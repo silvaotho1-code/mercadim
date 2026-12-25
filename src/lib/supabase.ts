@@ -203,67 +203,29 @@ export async function loadAllFromCloud(): Promise<CloudData> {
 }
 
 // ---------------- Escrita na nuvem ----------------
+// Só sobe o que mudou e só apaga o que foi excluído de propósito (ver merge.ts).
 
-// Sobe a coleção inteira e apaga da nuvem o que não existe mais no aparelho.
-// (Coleções pequenas — 19 produtos, poucos usuários/pedidos — então é rápido.)
-async function syncTable<T extends { id: string }>(
-  table: string,
-  rows: T[],
+export async function pushChanges<T>(
+  table: 'users' | 'products' | 'orders' | 'cash_registers',
+  upload: T[],
+  remove: string[],
   toRow: (r: T) => Record<string, unknown>,
 ): Promise<void> {
   if (!supabase) return;
-  const mapped = rows.map(toRow);
-  if (mapped.length > 0) {
-    const { error } = await supabase.from(table).upsert(mapped, { onConflict: 'id' });
+  if (upload.length > 0) {
+    const { error } = await supabase.from(table).upsert(upload.map(toRow), { onConflict: 'id' });
     if (error) throw error;
   }
-  const ids = rows.map((r) => r.id);
-  const { data, error: selErr } = await supabase.from(table).select('id');
-  if (selErr) throw selErr;
-  const stale = (data ?? []).map((r) => r.id as string).filter((id) => !ids.includes(id));
-  if (stale.length > 0) {
-    const { error } = await supabase.from(table).delete().in('id', stale);
+  if (remove.length > 0) {
+    const { error } = await supabase.from(table).delete().in('id', remove);
     if (error) throw error;
   }
 }
 
-export async function syncUsersToCloud(users: User[]): Promise<void> {
-  await syncTable('users', users, userToRow);
-}
-
-export async function syncProductsToCloud(products: Product[]): Promise<void> {
-  await syncTable('products', products, productToRow);
-}
-
-export async function syncOrdersToCloud(orders: Order[]): Promise<void> {
-  await syncTable('orders', orders, orderToRow);
-}
-
-export async function syncCashToCloud(
-  cashRegister: CashRegister | null,
-  cashHistory: CashRegister[],
-): Promise<void> {
-  const all = [...(cashRegister ? [cashRegister] : []), ...cashHistory];
-  await syncTable('cash_registers', all, cashToRow);
-}
-
-export async function syncConfigToCloud(config: StoreConfig): Promise<void> {
+export async function pushConfig(config: StoreConfig): Promise<void> {
   if (!supabase) return;
   const { error } = await supabase
     .from('store_config')
     .upsert({ id: 'main', data: config }, { onConflict: 'id' });
   if (error) throw error;
-}
-
-// Primeira vez com a nuvem vazia: sobe os dados iniciais do aparelho.
-export async function seedCloud(
-  users: User[],
-  products: Product[],
-  config: StoreConfig,
-): Promise<void> {
-  await Promise.all([
-    syncUsersToCloud(users),
-    syncProductsToCloud(products),
-    syncConfigToCloud(config),
-  ]);
 }

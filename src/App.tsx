@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   Barcode,
@@ -11,14 +11,12 @@ import {
   Edit3,
   Eye,
   EyeOff,
-  Fingerprint,
   LogOut,
   MessageCircle,
   Minus,
   Package,
   Plus,
   QrCode,
-  ScanFace,
   Settings,
   ShoppingCart,
   Store,
@@ -48,15 +46,26 @@ import {
 } from './types';
 import { INITIAL_CONFIG, INITIAL_PRODUCTS, INITIAL_USERS } from './data/seed';
 import {
+  cashToRow,
   isCloudConfigured,
   loadAllFromCloud,
-  seedCloud,
-  syncCashToCloud,
-  syncConfigToCloud,
-  syncOrdersToCloud,
-  syncProductsToCloud,
-  syncUsersToCloud,
+  orderToRow,
+  productToRow,
+  pushChanges,
+  pushConfig,
+  userToRow,
 } from './lib/supabase';
+import {
+  Snapshot,
+  cashTotalsOf,
+  combineCash,
+  combineProduct,
+  fingerprint,
+  mergeCollection,
+  snapEntry,
+} from './lib/merge';
+import { checkPassword, hashPassword, isHashed } from './lib/password';
+import { compressImage } from './lib/image';
 
 const LS_KEYS = {
   USERS: 'mercadinho_users_v1',
@@ -66,7 +75,31 @@ const LS_KEYS = {
   CASH: 'mercadinho_cash_v1',
   CASH_HISTORY: 'mercadinho_cash_history_v1',
   SESSION: 'mercadinho_session_v1',
+  SNAPSHOT: 'mercadim_sync_snapshot_v1',
 };
+
+const SYNC_INTERVAL_MS = 15000;
+
+interface SyncSnapshot {
+  users: Snapshot;
+  products: Snapshot;
+  orders: Snapshot;
+  cash: Snapshot;
+  config: string;
+}
+const EMPTY_SNAPSHOT: SyncSnapshot = { users: {}, products: {}, orders: {}, cash: {}, config: '' };
+
+function saveLS(key: string, value: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Número do pedido com sufixo, para dois aparelhos não gerarem o mesmo.
+const orderSuffix = () => Math.random().toString(36).slice(2, 4).toUpperCase();
 
 // E-mails dos usuários de demonstração (removidos). Se já existirem no aparelho
 // ou na nuvem, são descartados na abertura e somem da nuvem na sincronização.
@@ -172,75 +205,156 @@ export default function App() {
   const [online, setOnline] = useState(false);
   const [cloudReady, setCloudReady] = useState(false);
 
-  // Sync localStorage + nuvem (quando Online).
-  // O aparelho salva sempre no local; com internet, sobe para o Supabase também.
+  // O aparelho salva sempre no local; a nuvem é sincronizada em seguida.
+  const [storageFull, setStorageFull] = useState(false);
+  const [syncError, setSyncError] = useState(false);
   useEffect(() => {
-    localStorage.setItem(LS_KEYS.USERS, JSON.stringify(users));
-    if (online && cloudReady) syncUsersToCloud(users).catch(() => {});
-  }, [users, online, cloudReady]);
-  useEffect(() => {
-    localStorage.setItem(LS_KEYS.PRODUCTS, JSON.stringify(products));
-    if (online && cloudReady) syncProductsToCloud(products).catch(() => {});
-  }, [products, online, cloudReady]);
-  useEffect(() => {
-    localStorage.setItem(LS_KEYS.ORDERS, JSON.stringify(orders));
-    if (online && cloudReady) syncOrdersToCloud(orders).catch(() => {});
-  }, [orders, online, cloudReady]);
-  useEffect(() => {
-    localStorage.setItem(LS_KEYS.CONFIG, JSON.stringify(config));
-    if (online && cloudReady) syncConfigToCloud(config).catch(() => {});
-  }, [config, online, cloudReady]);
-  useEffect(() => {
-    localStorage.setItem(LS_KEYS.CASH, JSON.stringify(cashRegister));
-    if (online && cloudReady) syncCashToCloud(cashRegister, cashHistory).catch(() => {});
-  }, [cashRegister, cashHistory, online, cloudReady]);
-  useEffect(
-    () => localStorage.setItem(LS_KEYS.CASH_HISTORY, JSON.stringify(cashHistory)),
-    [cashHistory]
-  );
-  useEffect(() => localStorage.setItem(LS_KEYS.SESSION, JSON.stringify(currentUser)), [currentUser]);
+    const ok = [
+      saveLS(LS_KEYS.USERS, users),
+      saveLS(LS_KEYS.PRODUCTS, products),
+      saveLS(LS_KEYS.ORDERS, orders),
+      saveLS(LS_KEYS.CONFIG, config),
+      saveLS(LS_KEYS.CASH, cashRegister),
+      saveLS(LS_KEYS.CASH_HISTORY, cashHistory),
+      saveLS(LS_KEYS.SESSION, currentUser),
+    ].every(Boolean);
+    setStorageFull(!ok);
+  }, [users, products, orders, config, cashRegister, cashHistory, currentUser]);
 
-  // Carrega da nuvem na abertura (se o Supabase estiver configurado).
-  // Se a nuvem estiver vazia (primeira vez), sobe os dados do aparelho.
-  // Se a nuvem falhar, fica no Modo local com os dados do aparelho.
+  const stateRef = useRef({ users, products, orders, config, cashRegister, cashHistory });
+  stateRef.current = { users, products, orders, config, cashRegister, cashHistory };
+  const syncing = useRef(false);
+  const syncAgain = useRef(false);
+
+  const syncNow = useCallback(async () => {
+    if (!isCloudConfigured) return;
+    if (syncing.current) {
+      syncAgain.current = true;
+      return;
+    }
+    syncing.current = true;
+    try {
+      do {
+        syncAgain.current = false;
+        const cloud = await loadAllFromCloud();
+        // Daqui até aplicar não há espera: nada digitado agora se perde.
+        const local = stateRef.current;
+        const snap = loadLS<SyncSnapshot>(LS_KEYS.SNAPSHOT, EMPTY_SNAPSHOT);
+        const cloudHasProducts = cloud.products.length > 0;
+        const u = mergeCollection(local.users, cloud.users, snap.users);
+        u.merged = stripDemoUsers(u.merged);
+        const demoIds = cloud.users.filter((x) => !stripDemoUsers([x]).length).map((x) => x.id);
+        u.remove = [...new Set([...u.remove, ...demoIds])];
+        u.upload = stripDemoUsers(u.upload);
+        const p = mergeCollection(local.products, cloud.products, snap.products, {
+          combine: combineProduct,
+          // Aparelho novo não recria os produtos de exemplo na nuvem já em uso.
+          skipNew: (r) => cloudHasProducts && INITIAL_PRODUCTS.some((i) => i.id === r.id),
+        });
+        const o = mergeCollection(local.orders, cloud.orders, snap.orders);
+        o.merged.sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
+        const localCash = [...(local.cashRegister ? [local.cashRegister] : []), ...local.cashHistory];
+        const cloudCash = [...(cloud.cashRegister ? [cloud.cashRegister] : []), ...cloud.cashHistory];
+        const c = mergeCollection(localCash, cloudCash, snap.cash, {
+          combine: combineCash,
+        });
+
+        let nextConfig = local.config;
+        let uploadConfig = false;
+        const configChanged = snap.config !== '' && fingerprint(local.config) !== snap.config;
+        if (cloud.config && !configChanged) nextConfig = cloud.config;
+        else uploadConfig = !cloud.config || fingerprint(cloud.config) !== fingerprint(local.config);
+
+        const open = c.merged
+          .filter((r) => r.aberto)
+          .sort((x, y) => Date.parse(y.abertoEm) - Date.parse(x.abertoEm))[0] ?? null;
+        const history = c.merged
+          .filter((r) => r !== open)
+          .sort((x, y) => Date.parse(y.fechadoEm ?? y.abertoEm) - Date.parse(x.fechadoEm ?? x.abertoEm));
+
+        const next: SyncSnapshot = {
+          users: u.snapshot,
+          products: p.snapshot,
+          orders: o.snapshot,
+          cash: c.snapshot,
+          config: cloud.config ? fingerprint(cloud.config) : '',
+        };
+        saveLS(LS_KEYS.SNAPSHOT, next);
+
+        // Só atualiza a tela quando algo mudou de verdade.
+        const same = (x: unknown, y: unknown) => fingerprint(x) === fingerprint(y);
+        if (!same(u.merged, local.users)) setUsers(u.merged);
+        if (!same(p.merged, local.products)) setProducts(p.merged);
+        if (!same(o.merged, local.orders)) setOrders(o.merged);
+        if (!same(nextConfig, local.config)) setConfig(nextConfig);
+        if (!same(open, local.cashRegister)) setCashRegister(open);
+        if (!same(history, local.cashHistory)) setCashHistory(history);
+        stateRef.current = {
+          users: u.merged, products: p.merged, orders: o.merged,
+          config: nextConfig, cashRegister: open, cashHistory: history,
+        };
+        setCurrentUser((me) => {
+          if (!me) return me;
+          const fresh = u.merged.find((x) => x.id === me.id) ?? null;
+          return fresh && same(fresh, me) ? me : fresh;
+        });
+
+        // Envia o que mudou. Se falhar, continua pendente e tenta de novo.
+        await pushChanges('users', u.upload, u.remove, userToRow);
+        u.upload.forEach((r) => (next.users[r.id] = snapEntry(r)));
+        u.remove.forEach((id) => delete next.users[id]);
+        await pushChanges('products', p.upload, p.remove, productToRow);
+        p.upload.forEach((r) => (next.products[r.id] = snapEntry(r)));
+        p.remove.forEach((id) => delete next.products[id]);
+        saveLS(LS_KEYS.SNAPSHOT, next);
+        await pushChanges('orders', o.upload, o.remove, orderToRow);
+        o.upload.forEach((r) => (next.orders[r.id] = snapEntry(r)));
+        o.remove.forEach((id) => delete next.orders[id]);
+        await pushChanges('cash_registers', c.upload, c.remove, cashToRow);
+        c.upload.forEach((r) => (next.cash[r.id] = snapEntry(r)));
+        c.remove.forEach((id) => delete next.cash[id]);
+        if (uploadConfig) {
+          await pushConfig(nextConfig);
+          next.config = fingerprint(nextConfig);
+        }
+        saveLS(LS_KEYS.SNAPSHOT, next);
+      } while (syncAgain.current);
+      setOnline(true);
+      setSyncError(false);
+    } catch (err) {
+      console.error('Falha ao sincronizar', err);
+      setOnline(false);
+      setSyncError(true);
+    } finally {
+      syncing.current = false;
+      setCloudReady(true);
+    }
+  }, []);
+
+  // Sincroniza na abertura, a cada 15 s, ao voltar a internet e ao voltar para o app.
   useEffect(() => {
     if (!isCloudConfigured) {
       setCloudReady(true);
       return;
     }
-    let cancelled = false;
-    (async () => {
-      try {
-        const cloud = await loadAllFromCloud();
-        if (cancelled) return;
-        const cloudEmpty =
-          cloud.users.length === 0 && cloud.products.length === 0 && !cloud.config;
-        if (cloudEmpty) {
-          await seedCloud(users, products, config);
-          setOnline(true);
-          setCloudReady(true);
-          return;
-        }
-        setUsers(stripDemoUsers(cloud.users));
-        setProducts(cloud.products);
-        setOrders(cloud.orders);
-        if (cloud.config) setConfig(cloud.config);
-        setCashRegister(cloud.cashRegister);
-        setCashHistory(cloud.cashHistory);
-        setOnline(true);
-        setCloudReady(true);
-      } catch {
-        if (!cancelled) {
-          setOnline(false);
-          setCloudReady(true);
-        }
-      }
-    })();
+    syncNow();
+    const timer = setInterval(syncNow, SYNC_INTERVAL_MS);
+    const onVisible = () => document.visibilityState === 'visible' && syncNow();
+    window.addEventListener('online', syncNow);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener('online', syncNow);
+      document.removeEventListener('visibilitychange', onVisible);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [syncNow]);
+
+  // Sincroniza logo depois de qualquer alteração.
+  useEffect(() => {
+    if (!cloudReady) return;
+    const t = setTimeout(syncNow, 600);
+    return () => clearTimeout(t);
+  }, [users, products, orders, config, cashRegister, cashHistory, cloudReady, syncNow]);
 
   // Toast
   const [toast, setToast] = useState<string | null>(null);
@@ -279,7 +393,7 @@ export default function App() {
     email: '',
     senha: '',
     foto: '',
-    biometriaAtiva: true,
+    biometriaAtiva: false,
   });
 
   // Navigation tabs
@@ -328,9 +442,9 @@ export default function App() {
     nomeFantasia: '',
     telefone: '',
     email: '',
-    senha: '123',
+    senha: '',
     foto: '',
-    biometriaAtiva: true,
+    biometriaAtiva: false,
   });
 
   // PDV / Balcão
@@ -375,7 +489,9 @@ export default function App() {
     return orders.filter(
       (o) =>
         o.origem === 'APP' &&
-        (o.status === 'EM_SEPARACAO' || (o.formaPagamento === 'DINHEIRO' && o.precisaTroco)) &&
+        (o.status === 'EM_SEPARACAO' ||
+          (o.status === 'AGUARDANDO_COMPROVANTE_PIX' && !!o.comprovantePix) ||
+          (o.formaPagamento === 'DINHEIRO' && o.precisaTroco)) &&
         !o.notificacaoStaffLida
     ).length;
   }, [orders]);
@@ -395,50 +511,61 @@ export default function App() {
   // Handlers: File to base64
   const handleImageUpload = (file: File | undefined, cb: (b64: string) => void) => {
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') cb(reader.result);
-    };
-    reader.readAsDataURL(file);
+    compressImage(file)
+      .then(cb)
+      .catch(() => showToast('Não foi possível ler essa imagem.'));
   };
 
   // Auth
-  const handleLogin = (e: React.FormEvent) => {
+  // Cadastro público: só Cliente. Administrador apenas quando ainda não existe nenhum
+  // (primeiro acesso). Funcionários são criados pelo Administrador em "Cadastros".
+  const canCreateAdmin =
+    cloudReady && (!isCloudConfigured || online) && !users.some((u) => u.role === 'ADMIN');
+
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const found = users.find(
+    const typed = loginInput.trim().toLowerCase();
+    const digits = typed.replace(/\D/g, '');
+    const candidates = users.filter(
       (u) =>
-        (u.email.toLowerCase() === loginInput.toLowerCase() ||
-          u.codigo.toLowerCase() === loginInput.toLowerCase() ||
-          u.documento.replace(/\D/g, '') === loginInput.replace(/\D/g, '')) &&
-        u.senha === loginPass
+        u.email.toLowerCase() === typed ||
+        u.codigo.toLowerCase() === typed ||
+        (digits.length >= 11 && u.documento.replace(/\D/g, '') === digits)
     );
+    let found: User | undefined;
+    for (const u of candidates) {
+      if (await checkPassword(loginPass, u.senha)) {
+        found = u;
+        break;
+      }
+    }
     if (!found) {
-      showToast('Credenciais inválidas. Use os botões rápidos para testar!');
+      showToast('E-mail, código ou senha incorretos.');
       return;
     }
+    if (!isHashed(found.senha)) {
+      const senha = await hashPassword(loginPass);
+      found = { ...found, senha };
+      const updated = found;
+      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
+    }
+    setLoginPass('');
     setCurrentUser(found);
     showToast(`Bem-vindo(a), ${found.nome}!`);
   };
 
-  const handleBiometricLogin = (type: 'BIOMETRIA' | 'FACIAL') => {
-    const found =
-      users.find((u) => u.email.toLowerCase() === loginInput.toLowerCase()) ||
-      users.find((u) => u.biometriaAtiva);
-    if (!found) {
-      showToast('Nenhum usuário com biometria ativa.');
-      return;
-    }
-    setCurrentUser(found);
-    showToast(`Login por ${type === 'BIOMETRIA' ? 'Leitor Biométrico' : 'Reconhecimento Facial'} simulado: ${found.nome}`);
-  };
-
-  const handleRegister = (e: React.FormEvent) => {
+  const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!regForm.nome.trim() || !regForm.documento.trim() || !regForm.senha.trim()) {
       showToast('Preencha nome, documento e senha.');
       return;
     }
-    const prefix = regForm.role === 'ADMIN' ? 'ADM' : regForm.role === 'USER' ? 'FUN' : 'CLI';
+    if (regForm.role !== 'CLIENT' && !(regForm.role === 'ADMIN' && canCreateAdmin)) {
+      showToast('Esse perfil só pode ser criado pelo Administrador.');
+      return;
+    }
+    const senha = await hashPassword(regForm.senha);
+    const prefix = regForm.role === 'ADMIN' ? 'ADM' : 'CLI';
     const newUser: User = {
       id: `usr-${Date.now()}`,
       codigo: genCode(prefix, users),
@@ -450,7 +577,7 @@ export default function App() {
       nomeFantasia: regForm.docType === 'CNPJ' ? regForm.nomeFantasia : undefined,
       telefone: regForm.telefone,
       email: regForm.email || `${prefix.toLowerCase()}-${Date.now()}@mercadinho.com`,
-      senha: regForm.senha,
+      senha,
       foto: regForm.foto || undefined,
       biometriaAtiva: regForm.biometriaAtiva,
       createdAt: new Date().toISOString(),
@@ -514,7 +641,7 @@ export default function App() {
       }
     }
 
-    const num = `#${String(orders.length + 1).padStart(4, '0')}`;
+    const num = `#${String(orders.length + 1).padStart(4, '0')}-${orderSuffix()}`;
     const initialStatus: OrderStatus =
       checkoutPayment === 'PIX' ? 'AGUARDANDO_COMPROVANTE_PIX' : 'EM_SEPARACAO';
 
@@ -575,19 +702,43 @@ export default function App() {
           ? {
               ...o,
               comprovantePix: b64,
-              status: 'EM_SEPARACAO',
               notificacaoStaffLida: false,
               updatedAt: new Date().toISOString(),
             }
           : o
       )
     );
-    showToast('Comprovante PIX enviado! Pedido liberado para separação.');
+    showToast('Comprovante enviado! Aguarde a loja confirmar o pagamento.');
   };
 
   const updateOrderStatus = (orderId: string, status: OrderStatus) => {
     const target = orders.find((o) => o.id === orderId);
     if (!target) return;
+
+    // Pedido do app finalizado entra no caixa.
+    if (status === 'FINALIZADO' && target.origem === 'APP' && target.status !== 'FINALIZADO') {
+      if (!cashRegister) {
+        showToast('Abra o caixa (Venda no Balcão) antes de finalizar o pedido.');
+        return;
+      }
+      const movId = `mov-${target.id}`;
+      if (!cashRegister.movimentacoes.some((m) => m.id === movId)) {
+        setCashRegister({
+          ...cashRegister,
+          movimentacoes: [
+            {
+              id: movId,
+              tipo: 'VENDA',
+              descricao: `Pedido App ${target.numero}`,
+              valor: target.total,
+              formaPagamento: target.formaPagamento,
+              createdAt: new Date().toISOString(),
+            },
+            ...cashRegister.movimentacoes,
+          ],
+        });
+      }
+    }
 
     // Refund stock if cancelled
     if (status === 'CANCELADO' && target.status !== 'CANCELADO') {
@@ -720,18 +871,25 @@ export default function App() {
       nomeFantasia: u.nomeFantasia || '',
       telefone: u.telefone,
       email: u.email,
-      senha: u.senha,
+      senha: '',
       foto: u.foto || '',
       biometriaAtiva: u.biometriaAtiva,
     });
     setUserModalOpen(true);
   };
 
-  const saveUser = (e: React.FormEvent) => {
+  const saveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!editingUserId && userForm.senha.length < 4) {
+      showToast('Informe uma senha com pelo menos 4 caracteres.');
+      return;
+    }
+    const newHash = userForm.senha ? await hashPassword(userForm.senha) : null;
     if (editingUserId) {
       setUsers((prev) =>
-        prev.map((u) => (u.id === editingUserId ? { ...u, ...userForm } : u))
+        prev.map((u) =>
+          u.id === editingUserId ? { ...u, ...userForm, senha: newHash ?? u.senha } : u
+        )
       );
       showToast('Cadastro atualizado!');
     } else {
@@ -740,6 +898,7 @@ export default function App() {
         id: `usr-${Date.now()}`,
         codigo: genCode(prefix, users),
         ...userForm,
+        senha: newHash as string,
         createdAt: new Date().toISOString(),
       };
       setUsers((prev) => [...prev, newUser]);
@@ -854,7 +1013,7 @@ export default function App() {
   const finishPdvSale = () => {
     if (!cashRegister || pdvCart.length === 0) return;
     const total = pdvCart.reduce((s, i) => s + i.precoUnitario * i.quantidade, 0);
-    const num = `#B-${String(orders.length + 1).padStart(3, '0')}`;
+    const num = `#B-${String(orders.length + 1).padStart(3, '0')}-${orderSuffix()}`;
 
     const mov = {
       id: `mov-${Date.now()}`,
@@ -900,26 +1059,13 @@ export default function App() {
     showToast(`Venda Balcão ${num} finalizada (${formatBRL(total)})!`);
   };
 
-  const cashTotals = useMemo(() => {
-    if (!cashRegister) {
-      return { pix: 0, dinheiro: 0, cartao: 0, sangrias: 0, suprimentos: 0, saldoGaveta: 0 };
-    }
-    let pix = 0,
-      dinheiro = 0,
-      cartao = 0,
-      sangrias = 0,
-      suprimentos = 0;
-    for (const m of cashRegister.movimentacoes) {
-      if (m.tipo === 'VENDA') {
-        if (m.formaPagamento === 'PIX') pix += m.valor;
-        else if (m.formaPagamento === 'DINHEIRO') dinheiro += m.valor;
-        else if (m.formaPagamento === 'CARTAO_CREDITO') cartao += m.valor;
-      } else if (m.tipo === 'SANGRIA') sangrias += m.valor;
-      else if (m.tipo === 'SUPRIMENTO') suprimentos += m.valor;
-    }
-    const saldoGaveta = cashRegister.valorInicial + dinheiro + suprimentos - sangrias;
-    return { pix, dinheiro, cartao, sangrias, suprimentos, saldoGaveta };
-  }, [cashRegister]);
+  const cashTotals = useMemo(
+    () =>
+      cashRegister
+        ? cashTotalsOf(cashRegister)
+        : { pix: 0, dinheiro: 0, cartao: 0, sangrias: 0, suprimentos: 0, saldoGaveta: 0 },
+    [cashRegister]
+  );
 
   const closeCashRegister = () => {
     if (!cashRegister) return;
@@ -1005,7 +1151,7 @@ export default function App() {
                   </label>
                   <input
                     className="w-full mt-1 border border-[#333333] rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6A00]"
-                    placeholder="Ex: cliente@mercadinho.com"
+                    placeholder="Seu e-mail, código ou documento"
                     value={loginInput}
                     onChange={(e) => setLoginInput(e.target.value)}
                   />
@@ -1026,23 +1172,6 @@ export default function App() {
                 >
                   Entrar
                 </button>
-
-                <div className="grid grid-cols-2 gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleBiometricLogin('BIOMETRIA')}
-                    className="flex items-center justify-center gap-2 border border-[#FF6A00]/40 bg-[#241A12] text-[#FF8C1A] py-2.5 rounded-xl text-xs font-bold hover:bg-[#2A1E14]"
-                  >
-                    <Fingerprint className="w-4 h-4" /> Biometria
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleBiometricLogin('FACIAL')}
-                    className="flex items-center justify-center gap-2 border border-[#FF6A00]/40 bg-[#241A12] text-[#FF8C1A] py-2.5 rounded-xl text-xs font-bold hover:bg-[#2A1E14]"
-                  >
-                    <ScanFace className="w-4 h-4" /> Facial
-                  </button>
-                </div>
 
               </form>
             </div>
@@ -1068,7 +1197,9 @@ export default function App() {
                     { role: 'CLIENT' as UserRole, icon: Store, title: 'Cliente', desc: 'Faz pedidos no app e retira no local.' },
                     { role: 'USER' as UserRole, icon: Users, title: 'Usuário', desc: 'Funcionário: atende pedidos e vende no balcão.' },
                   ]
-                ).map(({ role, icon: Icon, title, desc }) => (
+                )
+                  .filter(({ role }) => role === 'CLIENT' || (role === 'ADMIN' && canCreateAdmin))
+                  .map(({ role, icon: Icon, title, desc }) => (
                   <button
                     key={role}
                     onClick={() => {
@@ -1198,17 +1329,6 @@ export default function App() {
                   />
                 </div>
 
-                <label className="flex items-center gap-2 text-xs text-[#A3A3A3]">
-                  <input
-                    type="checkbox"
-                    checked={regForm.biometriaAtiva}
-                    onChange={(e) =>
-                      setRegForm({ ...regForm, biometriaAtiva: e.target.checked })
-                    }
-                  />
-                  Habilitar leitor biométrico / reconhecimento facial
-                </label>
-
                 <button
                   type="submit"
                   className="w-full bg-gradient-to-r from-[#FF6A00] to-[#FF3D00] hover:from-[#E85D00] hover:to-[#E63500] text-white font-extrabold py-3 rounded-xl"
@@ -1271,9 +1391,9 @@ export default function App() {
                   ? 'bg-green-500/20 text-green-300 border-green-500/40'
                   : 'bg-[#241A12] text-[#FFC46B] border-[#FF6A00]/40'
               }`}
-              title={online ? 'Conectado ao Supabase — sincroniza entre aparelhos' : 'Sem Supabase — salva só neste aparelho'}
+              title={online ? 'Conectado ao Supabase — sincroniza entre aparelhos' : syncError ? 'Sem conexão — salvo no aparelho, envia quando voltar' : 'Sem Supabase — salva só neste aparelho'}
             >
-              {online ? '● Online' : '● Modo local'}
+              {online ? '● Online' : syncError ? '● Sem conexão' : '● Modo local'}
             </span>
 
             {/* Bell Notifications */}
@@ -1315,7 +1435,11 @@ export default function App() {
             )}
 
             <button
-              onClick={() => setCurrentUser(null)}
+              onClick={() => {
+                setCurrentUser(null);
+                setAuthScreen('WELCOME');
+                setRegForm((f) => ({ ...f, role: 'CLIENT', documento: '', nome: '', email: '', telefone: '', senha: '', foto: '' }));
+              }}
               className="p-2 rounded-xl bg-[#171717]/15 hover:bg-[#171717]/25 transition"
               title="Sair"
             >
@@ -1422,6 +1546,14 @@ export default function App() {
           activeTab === 'BALCAO' ? 'max-w-none px-3 sm:px-6' : 'max-w-7xl'
         }`}
       >
+        {(storageFull || syncError) && (
+          <div className="mb-4 bg-red-950 border border-red-500/40 rounded-xl p-3 text-red-200 text-sm">
+            {storageFull
+              ? 'Armazenamento do aparelho cheio: apague fotos antigas.'
+              : 'Sem conexão com a nuvem. Os dados ficam salvos aqui e serão enviados quando voltar.'}
+          </div>
+        )}
+
         {/* Low stock alert for staff */}
         {isStaff && lowStockProducts.length > 0 && activeTab !== 'LOJA' && (
           <div className="mb-4 bg-[#241A12] border border-[#FF6A00]/30 rounded-xl p-3 flex items-center gap-2 text-[#FFB347] text-sm">
@@ -1720,6 +1852,17 @@ export default function App() {
                     )}
 
                     <div className="flex flex-wrap gap-2 pt-2 border-t">
+                      {order.status === 'AGUARDANDO_COMPROVANTE_PIX' && (
+                        <button
+                          onClick={() => {
+                            if (window.confirm(`Conferiu o PIX de ${formatBRL(order.total)} no banco?`))
+                              updateOrderStatus(order.id, 'EM_SEPARACAO');
+                          }}
+                          className="bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-1.5 rounded-lg text-xs font-bold"
+                        >
+                          Confirmar pagamento PIX
+                        </button>
+                      )}
                       {order.status === 'EM_SEPARACAO' && (
                         <button
                           onClick={() => updateOrderStatus(order.id, 'PRONTO_RETIRADA')}
@@ -2269,9 +2412,9 @@ export default function App() {
                     nomeFantasia: '',
                     telefone: '',
                     email: '',
-                    senha: '123',
+                    senha: '',
                     foto: '',
-                    biometriaAtiva: true,
+                    biometriaAtiva: false,
                   });
                   setUserModalOpen(true);
                 }}
@@ -2748,6 +2891,14 @@ export default function App() {
               placeholder="E-mail"
               value={userForm.email}
               onChange={(e) => setUserForm({ ...userForm, email: e.target.value })}
+            />
+            <input
+              type="password"
+              autoComplete="new-password"
+              className="w-full border rounded-lg px-3 py-2 text-sm"
+              placeholder={editingUserId ? 'Nova senha (vazio = manter)' : 'Senha'}
+              value={userForm.senha}
+              onChange={(e) => setUserForm({ ...userForm, senha: e.target.value })}
             />
             <button
               type="submit"
