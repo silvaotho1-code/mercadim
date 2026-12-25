@@ -2,8 +2,8 @@
 -- Rodar TODO este arquivo no SQL Editor. Pode rodar de novo sem duplicar nada.
 -- ATENÇÃO: apaga os cadastros antigos (sem login do Supabase). Produtos, pedidos e caixa ficam.
 --
--- Depois de se cadastrar no app, virar Administrador (troque o e-mail e rode só esta linha):
---   update public.users set role = 'ADMIN' where email = 'seu@email.com';
+-- Existe no máximo UM Administrador: a opção aparece no cadastro do app só enquanto
+-- não houver nenhum.
 
 create table if not exists public.users (
   id text primary key,
@@ -109,13 +109,23 @@ create or replace function public.is_admin() returns boolean
 language sql stable security definer set search_path = public as
 $$ select coalesce(public.my_role() = 'ADMIN', false) $$;
 
--- Todo cadastro novo entra como CLIENTE (o app não escolhe o perfil).
+-- Só um Administrador.
+create unique index if not exists users_um_admin on public.users ((role)) where role = 'ADMIN';
+
+create or replace function public.has_admin() returns boolean
+language sql stable security definer set search_path = public as
+$$ select exists (select 1 from public.users where role = 'ADMIN') $$;
+
+-- Cadastro novo entra como CLIENTE; ADMIN só se ainda não existir nenhum.
 create or replace function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare m jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb);
+declare m jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb); perfil text := 'CLIENT';
 begin
+  perform pg_advisory_xact_lock(724001); -- dois cadastros ao mesmo tempo esperam a vez
+  if m->>'role' = 'ADMIN' and not public.has_admin() then perfil := 'ADMIN'; end if;
   insert into public.users (id, codigo, role, doc_type, documento, nome, razao_social, nome_fantasia, telefone, email)
-  values (new.id::text, 'CLI-' || lpad(nextval('public.cliente_seq')::text, 4, '0'), 'CLIENT',
+  values (new.id::text,
+    case when perfil = 'ADMIN' then 'ADM-0001' else 'CLI-' || lpad(nextval('public.cliente_seq')::text, 4, '0') end, perfil,
     coalesce(m->>'docType', 'CPF'), coalesce(m->>'documento', ''),
     coalesce(nullif(m->>'nome', ''), split_part(new.email, '@', 1)),
     nullif(m->>'razaoSocial', ''), nullif(m->>'nomeFantasia', ''),
@@ -392,6 +402,8 @@ revoke execute on function
   public.attach_receipt(text,text), public.set_order_status(text,text), public.set_order_change(text,numeric),
   public.mark_read(), public.open_cash(numeric), public.cash_move(text,numeric,text), public.close_cash()
   from public, anon, authenticated;
+revoke execute on function public.has_admin() from public;
+grant execute on function public.has_admin() to anon, authenticated;
 grant execute on function
   public.my_role(), public.is_staff(), public.is_admin(), public.delete_account(text),
   public.create_order(text,jsonb,text,text,text,boolean,numeric), public.create_counter_sale(text,jsonb,text),

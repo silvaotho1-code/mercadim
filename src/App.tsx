@@ -413,7 +413,17 @@ export default function App() {
       .catch(() => showToast('Não foi possível ler essa imagem.'));
   };
 
-  // Auth (Supabase). Todo cadastro novo é de Cliente; o Administrador muda o tipo depois.
+  // Auth (Supabase). Cadastro é de Cliente; só pode existir um Administrador.
+  const [canCreateAdmin, setCanCreateAdmin] = useState(false);
+  useEffect(() => {
+    if (sessionId || !isCloudConfigured) return;
+    setCanCreateAdmin(false);
+    setRegForm((f) => ({ ...f, role: 'CLIENT' }));
+    rpc('has_admin')
+      .then((exists) => setCanCreateAdmin(exists === false))
+      .catch(() => {});
+  }, [sessionId, authScreen]);
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!supabase) return;
@@ -435,6 +445,10 @@ export default function App() {
       showToast('Preencha nome, documento e e-mail.');
       return;
     }
+    if (regForm.role === 'ADMIN' && !canCreateAdmin) {
+      showToast('Já existe um Administrador. Cadastre-se como Cliente.');
+      return;
+    }
     if (regForm.senha.length < 6) {
       showToast('A senha precisa ter pelo menos 6 caracteres.');
       return;
@@ -444,6 +458,7 @@ export default function App() {
       password: regForm.senha,
       options: {
         data: {
+          role: regForm.role === 'ADMIN' ? 'ADMIN' : 'CLIENT',
           nome: regForm.nome.trim(),
           documento: regForm.documento,
           docType: regForm.docType,
@@ -940,6 +955,22 @@ export default function App() {
                 </h2>
               </div>
               <form onSubmit={handleRegister} className="p-5 space-y-3">
+                <div className="grid grid-cols-2 gap-2">
+                    {(['CLIENT', 'ADMIN'] as UserRole[]).map((role) => (
+                      <button
+                        key={role}
+                        type="button"
+                        onClick={() => setRegForm((f) => ({ ...f, role }))}
+                        className={`py-2.5 rounded-xl text-sm font-bold border-2 ${
+                          regForm.role === role
+                            ? 'border-[#FF6A00] bg-[#241A12] text-[#FF8C1A]'
+                            : 'border-[#2A2A2A] text-[#A3A3A3]'
+                        }`}
+                      >
+                        {role === 'ADMIN' ? 'Administrador' : 'Cliente'}
+                      </button>
+                    ))}
+                  </div>
                 <div>
                   <label className="text-xs font-semibold text-[#A3A3A3]">Documento</label>
                   <div className="flex gap-2 mt-1">
@@ -1042,6 +1073,11 @@ export default function App() {
           )}
         </div>
         <p className="text-xs text-[#FFC46B]/70 mt-4">By Fabiano Aquino</p>
+        {toast && (
+          <div className="fixed bottom-5 right-5 z-50 bg-slate-900 text-white px-4 py-3 rounded-xl shadow-lg text-sm font-medium">
+            {toast}
+          </div>
+        )}
       </div>
     );
   }
@@ -2524,7 +2560,7 @@ export default function App() {
             >
               <option value="CLIENT">Cliente</option>
               <option value="USER">Usuário (Funcionário)</option>
-              <option value="ADMIN">Administrador</option>
+              {userForm.role === 'ADMIN' && <option value="ADMIN">Administrador</option>}
             </select>
             <input
               required
