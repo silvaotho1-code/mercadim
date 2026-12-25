@@ -73,6 +73,7 @@ const newId = (prefix: string) =>
   `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 const authMessage = (msg: string) => {
+  if (/database error/i.test(msg)) return 'Não foi possível cadastrar. Confira o código.';
   if (/invalid login/i.test(msg)) return 'E-mail ou senha incorretos.';
   if (/already registered|already exists/i.test(msg)) return 'Esse e-mail já tem cadastro.';
   if (/password/i.test(msg)) return 'A senha precisa ter pelo menos 6 caracteres.';
@@ -293,6 +294,10 @@ export default function App() {
     biometriaAtiva: false,
   });
 
+  // Códigos de cadastro (o banco só entrega para o Administrador)
+  const [codigoConvite, setCodigoConvite] = useState('');
+  const [invites, setInvites] = useState<{ code: string; role: UserRole }[]>([]);
+
   // Navigation tabs
   const [activeTab, setActiveTab] = useState<
     'LOJA' | 'MEUS_PEDIDOS' | 'PEDIDOS' | 'BALCAO' | 'CAIXA' | 'PRODUTOS' | 'USUARIOS' | 'CONFIG'
@@ -446,19 +451,38 @@ export default function App() {
       return;
     }
     if (regForm.role === 'ADMIN' && !canCreateAdmin) {
-      showToast('Já existe um Administrador. Cadastre-se como Cliente.');
+      showToast('Já existe um Administrador.');
       return;
     }
     if (regForm.senha.length < 6) {
       showToast('A senha precisa ter pelo menos 6 caracteres.');
       return;
     }
+    if (regForm.role !== 'ADMIN') {
+      if (!codigoConvite.trim()) {
+        showToast('Digite o código fornecido pelo Administrador.');
+        return;
+      }
+      const { data: valido, error: erroCodigo } = await supabase.rpc('check_invite', {
+        p_code: codigoConvite,
+        p_role: regForm.role,
+      });
+      if (erroCodigo) {
+        showToast(authMessage(erroCodigo.message));
+        return;
+      }
+      if (!valido) {
+        showToast('Código inválido ou já usado.');
+        return;
+      }
+    }
     const { data, error } = await supabase.auth.signUp({
       email: regForm.email.trim(),
       password: regForm.senha,
       options: {
         data: {
-          role: regForm.role === 'ADMIN' ? 'ADMIN' : 'CLIENT',
+          role: regForm.role,
+          codigoConvite: regForm.role === 'ADMIN' ? '' : codigoConvite,
           nome: regForm.nome.trim(),
           documento: regForm.documento,
           docType: regForm.docType,
@@ -480,6 +504,7 @@ export default function App() {
       await updateUserRow(data.session.user.id, { foto: regForm.foto }).catch(() => {});
     }
     setRegForm((f) => ({ ...f, senha: '', foto: '' }));
+    setCodigoConvite('');
     showToast('Cadastro criado!');
   };
 
@@ -490,6 +515,19 @@ export default function App() {
     setPdvCart([]);
     setAuthScreen('WELCOME');
   };
+
+  const loadInvites = async () => {
+    if (!supabase) return;
+    const { data } = await supabase
+      .from('invites')
+      .select('code, role')
+      .is('used_by', null)
+      .order('created_at', { ascending: false });
+    setInvites((data ?? []) as { code: string; role: UserRole }[]);
+  };
+  useEffect(() => {
+    if (activeTab === 'USUARIOS' && sessionId) loadInvites();
+  }, [activeTab, sessionId, users.length]);
 
   // Cart
   const addToCart = (product: Product) => {
@@ -852,7 +890,7 @@ export default function App() {
       regForm.role === 'ADMIN'
         ? 'Administrador'
         : regForm.role === 'USER'
-          ? 'Usuário (Funcionário)'
+          ? 'Usuário'
           : 'Cliente';
 
     return (
@@ -955,8 +993,8 @@ export default function App() {
                 </h2>
               </div>
               <form onSubmit={handleRegister} className="p-5 space-y-3">
-                <div className="grid grid-cols-2 gap-2">
-                    {(['CLIENT', 'ADMIN'] as UserRole[]).map((role) => (
+                <div className="grid grid-cols-3 gap-2">
+                    {(['CLIENT', 'ADMIN', 'USER'] as UserRole[]).map((role) => (
                       <button
                         key={role}
                         type="button"
@@ -967,10 +1005,18 @@ export default function App() {
                             : 'border-[#2A2A2A] text-[#A3A3A3]'
                         }`}
                       >
-                        {role === 'ADMIN' ? 'Administrador' : 'Cliente'}
+                        {role === 'ADMIN' ? 'Administrador' : role === 'USER' ? 'Usuário' : 'Cliente'}
                       </button>
                     ))}
                   </div>
+                {regForm.role !== 'ADMIN' && (
+                  <input
+                    className="w-full border-2 border-[#FF6A00]/60 rounded-xl px-3 py-2 text-sm uppercase"
+                    placeholder="Código do Administrador"
+                    value={codigoConvite}
+                    onChange={(e) => setCodigoConvite(e.target.value)}
+                  />
+                )}
                 <div>
                   <label className="text-xs font-semibold text-[#A3A3A3]">Documento</label>
                   <div className="flex gap-2 mt-1">
@@ -1115,7 +1161,7 @@ export default function App() {
                 {currentUser.role === 'ADMIN'
                   ? 'Administrador'
                   : currentUser.role === 'USER'
-                  ? 'Funcionário'
+                  ? 'Usuário'
                   : 'Cliente'}
               </p>
             </div>
@@ -2116,8 +2162,37 @@ export default function App() {
             <div className="flex justify-between items-center">
               <h2 className="text-lg font-bold">Cadastros ({users.length})</h2>
               <p className="text-xs text-[#8A8A8A]">
-                Funcionário: a pessoa se cadastra no app e você muda o tipo aqui.
+                Cada código vale para um cadastro.
               </p>
+            </div>
+
+            <div className="bg-[#171717] rounded-2xl border p-4 space-y-3">
+              <div className="flex flex-wrap gap-2">
+                {(['CLIENT', 'USER'] as UserRole[]).map((role) => (
+                  <button
+                    key={role}
+                    onClick={() => run(() => rpc('create_invite', { p_role: role })).then(loadInvites)}
+                    className="bg-[#FF6A00] text-white font-bold text-sm px-4 py-2 rounded-xl"
+                  >
+                    Gerar código de {role === 'USER' ? 'Usuário' : 'Cliente'}
+                  </button>
+                ))}
+              </div>
+              {invites.map((c) => (
+                <div key={c.code} className="flex items-center justify-between gap-2 text-sm">
+                  <span>
+                    <span className="font-mono font-bold text-[#FF8C1A] select-all">{c.code}</span>{' '}
+                    • {c.role === 'USER' ? 'Usuário' : 'Cliente'}
+                  </span>
+                  <button
+                    onClick={() => run(() => rpc('delete_invite', { p_code: c.code })).then(loadInvites)}
+                    className="text-red-600"
+                    title="Apagar código"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
             </div>
 
             <div className="bg-[#171717] rounded-2xl border overflow-x-auto">
@@ -2230,7 +2305,7 @@ export default function App() {
             <div className="bg-[#171717] rounded-2xl border p-5 space-y-3">
               <h2 className="font-bold text-lg">Controle de Visibilidade (Menus)</h2>
               <p className="text-xs text-[#8A8A8A]">
-                Escolha o que fica visível ou oculto para Clientes e Usuários (Funcionários).
+                Escolha o que fica visível ou oculto para Clientes e Usuários.
               </p>
               {[
                 { key: 'mostrarVendaBalcaoParaUser', label: 'Mostrar Venda no Balcão para Usuários' },
@@ -2559,7 +2634,7 @@ export default function App() {
               onChange={(e) => setUserForm({ ...userForm, role: e.target.value as UserRole })}
             >
               <option value="CLIENT">Cliente</option>
-              <option value="USER">Usuário (Funcionário)</option>
+              <option value="USER">Usuário</option>
               {userForm.role === 'ADMIN' && <option value="ADMIN">Administrador</option>}
             </select>
             <input

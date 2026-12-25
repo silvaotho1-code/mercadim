@@ -95,6 +95,16 @@ create unique index if not exists cash_registers_um_aberto on public.cash_regist
 
 create sequence if not exists public.cliente_seq;
 create sequence if not exists public.pedido_seq;
+create sequence if not exists public.usuario_seq;
+
+-- Códigos gerados pelo Administrador. Cada um vale para UM cadastro, de um tipo.
+create table if not exists public.invites (
+  code text primary key,
+  role text not null check (role in ('USER', 'CLIENT')),
+  created_at timestamptz not null default now(),
+  used_by text,
+  used_at timestamptz
+);
 
 -- ---------------- Perfil ----------------
 create or replace function public.my_role() returns text
@@ -116,22 +126,52 @@ create or replace function public.has_admin() returns boolean
 language sql stable security definer set search_path = public as
 $$ select exists (select 1 from public.users where role = 'ADMIN') $$;
 
--- Cadastro novo entra como CLIENTE; ADMIN só se ainda não existir nenhum.
+-- ADMIN: só o primeiro. USUÁRIO e CLIENTE: só com código do Administrador.
 create or replace function public.handle_new_user() returns trigger
 language plpgsql security definer set search_path = public as $$
-declare m jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb); perfil text := 'CLIENT';
+declare m jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb); perfil text; cod text;
 begin
-  perform pg_advisory_xact_lock(724001); -- dois cadastros ao mesmo tempo esperam a vez
-  if m->>'role' = 'ADMIN' and not public.has_admin() then perfil := 'ADMIN'; end if;
+  perfil := coalesce(m->>'role', 'CLIENT');
+  if perfil = 'ADMIN' then
+    perform pg_advisory_xact_lock(724001); -- dois cadastros ao mesmo tempo esperam a vez
+    if public.has_admin() then raise exception 'Já existe um Administrador.'; end if;
+    cod := 'ADM-0001';
+  else
+    update public.invites set used_by = new.id::text, used_at = now()
+     where code = upper(trim(m->>'codigoConvite')) and role = perfil and used_by is null;
+    if not found then raise exception 'Código inválido ou já usado.'; end if;
+    cod := case when perfil = 'USER' then 'USR-' || lpad(nextval('public.usuario_seq')::text, 4, '0')
+                else 'CLI-' || lpad(nextval('public.cliente_seq')::text, 4, '0') end;
+  end if;
   insert into public.users (id, codigo, role, doc_type, documento, nome, razao_social, nome_fantasia, telefone, email)
-  values (new.id::text,
-    case when perfil = 'ADMIN' then 'ADM-0001' else 'CLI-' || lpad(nextval('public.cliente_seq')::text, 4, '0') end, perfil,
+  values (new.id::text, cod, perfil,
     coalesce(m->>'docType', 'CPF'), coalesce(m->>'documento', ''),
     coalesce(nullif(m->>'nome', ''), split_part(new.email, '@', 1)),
     nullif(m->>'razaoSocial', ''), nullif(m->>'nomeFantasia', ''),
     coalesce(m->>'telefone', ''), new.email)
   on conflict (id) do nothing;
   return new;
+end $$;
+
+create or replace function public.check_invite(p_code text, p_role text) returns boolean
+language sql stable security definer set search_path = public as
+$$ select exists (select 1 from public.invites
+     where code = upper(trim(p_code)) and role = p_role and used_by is null) $$;
+
+create or replace function public.create_invite(p_role text) returns text
+language plpgsql security definer set search_path = public as $$
+declare c text := upper(substr(replace(gen_random_uuid()::text, '-', ''), 1, 8));
+begin
+  if not public.is_admin() then raise exception 'Sem permissão.'; end if;
+  insert into public.invites (code, role) values (c, p_role);
+  return c;
+end $$;
+
+create or replace function public.delete_invite(p_code text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.is_admin() then raise exception 'Sem permissão.'; end if;
+  delete from public.invites where code = p_code and used_by is null;
 end $$;
 
 drop trigger if exists on_auth_user_created on auth.users;
@@ -362,11 +402,12 @@ alter table public.products enable row level security;
 alter table public.orders enable row level security;
 alter table public.store_config enable row level security;
 alter table public.cash_registers enable row level security;
+alter table public.invites enable row level security;
 
 -- Remove qualquer regra antiga (inclusive o "Acesso total").
 do $$ declare p record; begin
   for p in select policyname, tablename from pg_policies where schemaname = 'public'
-    and tablename in ('users','products','orders','store_config','cash_registers') loop
+    and tablename in ('users','products','orders','store_config','cash_registers','invites') loop
     execute format('drop policy %I on public.%I', p.policyname, p.tablename);
   end loop;
 end $$;
@@ -386,6 +427,10 @@ create policy config_admin on public.store_config for all to authenticated
   using (public.is_admin()) with check (public.is_admin());
 create policy caixa_ver on public.cash_registers for select to authenticated using (public.is_staff());
 
+create policy convites_admin on public.invites for select to authenticated using (public.is_admin());
+
+revoke all on public.invites from anon, authenticated;
+grant select on public.invites to authenticated;
 revoke all on public.users, public.products, public.orders, public.store_config, public.cash_registers
   from anon, authenticated;
 grant usage on schema public to anon, authenticated;
@@ -410,5 +455,10 @@ grant execute on function
   public.attach_receipt(text,text), public.set_order_status(text,text), public.set_order_change(text,numeric),
   public.mark_read(), public.open_cash(numeric), public.cash_move(text,numeric,text), public.close_cash()
   to authenticated;
+
+revoke execute on function public.check_invite(text,text), public.create_invite(text), public.delete_invite(text)
+  from public, anon, authenticated;
+grant execute on function public.check_invite(text,text) to anon, authenticated;
+grant execute on function public.create_invite(text), public.delete_invite(text) to authenticated;
 
 notify pgrst, 'reload schema';
