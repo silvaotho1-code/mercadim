@@ -47,6 +47,16 @@ import {
   UserRole,
 } from './types';
 import { INITIAL_CONFIG, INITIAL_PRODUCTS, INITIAL_USERS } from './data/seed';
+import {
+  isCloudConfigured,
+  loadAllFromCloud,
+  seedCloud,
+  syncCashToCloud,
+  syncConfigToCloud,
+  syncOrdersToCloud,
+  syncProductsToCloud,
+  syncUsersToCloud,
+} from './lib/supabase';
 
 const LS_KEYS = {
   USERS: 'mercadinho_users_v1',
@@ -148,17 +158,79 @@ export default function App() {
     loadLS(LS_KEYS.SESSION, null)
   );
 
-  // Sync localStorage
-  useEffect(() => localStorage.setItem(LS_KEYS.USERS, JSON.stringify(users)), [users]);
-  useEffect(() => localStorage.setItem(LS_KEYS.PRODUCTS, JSON.stringify(products)), [products]);
-  useEffect(() => localStorage.setItem(LS_KEYS.ORDERS, JSON.stringify(orders)), [orders]);
-  useEffect(() => localStorage.setItem(LS_KEYS.CONFIG, JSON.stringify(config)), [config]);
-  useEffect(() => localStorage.setItem(LS_KEYS.CASH, JSON.stringify(cashRegister)), [cashRegister]);
+  // Supabase: Online (nuvem) ou Modo local (só o aparelho).
+  const [online, setOnline] = useState(false);
+  const [cloudReady, setCloudReady] = useState(false);
+
+  // Sync localStorage + nuvem (quando Online).
+  // O aparelho salva sempre no local; com internet, sobe para o Supabase também.
+  useEffect(() => {
+    localStorage.setItem(LS_KEYS.USERS, JSON.stringify(users));
+    if (online && cloudReady) syncUsersToCloud(users).catch(() => {});
+  }, [users, online, cloudReady]);
+  useEffect(() => {
+    localStorage.setItem(LS_KEYS.PRODUCTS, JSON.stringify(products));
+    if (online && cloudReady) syncProductsToCloud(products).catch(() => {});
+  }, [products, online, cloudReady]);
+  useEffect(() => {
+    localStorage.setItem(LS_KEYS.ORDERS, JSON.stringify(orders));
+    if (online && cloudReady) syncOrdersToCloud(orders).catch(() => {});
+  }, [orders, online, cloudReady]);
+  useEffect(() => {
+    localStorage.setItem(LS_KEYS.CONFIG, JSON.stringify(config));
+    if (online && cloudReady) syncConfigToCloud(config).catch(() => {});
+  }, [config, online, cloudReady]);
+  useEffect(() => {
+    localStorage.setItem(LS_KEYS.CASH, JSON.stringify(cashRegister));
+    if (online && cloudReady) syncCashToCloud(cashRegister, cashHistory).catch(() => {});
+  }, [cashRegister, cashHistory, online, cloudReady]);
   useEffect(
     () => localStorage.setItem(LS_KEYS.CASH_HISTORY, JSON.stringify(cashHistory)),
     [cashHistory]
   );
   useEffect(() => localStorage.setItem(LS_KEYS.SESSION, JSON.stringify(currentUser)), [currentUser]);
+
+  // Carrega da nuvem na abertura (se o Supabase estiver configurado).
+  // Se a nuvem estiver vazia (primeira vez), sobe os dados do aparelho.
+  // Se a nuvem falhar, fica no Modo local com os dados do aparelho.
+  useEffect(() => {
+    if (!isCloudConfigured) {
+      setCloudReady(true);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const cloud = await loadAllFromCloud();
+        if (cancelled) return;
+        const cloudEmpty =
+          cloud.users.length === 0 && cloud.products.length === 0 && !cloud.config;
+        if (cloudEmpty) {
+          await seedCloud(users, products, config);
+          setOnline(true);
+          setCloudReady(true);
+          return;
+        }
+        setUsers(cloud.users);
+        setProducts(cloud.products);
+        setOrders(cloud.orders);
+        if (cloud.config) setConfig(cloud.config);
+        setCashRegister(cloud.cashRegister);
+        setCashHistory(cloud.cashHistory);
+        setOnline(true);
+        setCloudReady(true);
+      } catch {
+        if (!cancelled) {
+          setOnline(false);
+          setCloudReady(true);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Toast
   const [toast, setToast] = useState<string | null>(null);
@@ -1199,6 +1271,18 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            {/* Selo Online / Modo local */}
+            <span
+              className={`text-[11px] font-bold rounded-full px-2.5 py-1.5 border whitespace-nowrap ${
+                online
+                  ? 'bg-green-500/20 text-green-300 border-green-500/40'
+                  : 'bg-[#241A12] text-[#FFC46B] border-[#FF6A00]/40'
+              }`}
+              title={online ? 'Conectado ao Supabase — sincroniza entre aparelhos' : 'Sem Supabase — salva só neste aparelho'}
+            >
+              {online ? '● Online' : '● Modo local'}
+            </span>
+
             {/* Bell Notifications */}
             <button
               onClick={() => {
