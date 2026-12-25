@@ -68,6 +68,16 @@ const LS_KEYS = {
   SESSION: 'mercadinho_session_v1',
 };
 
+// E-mails dos usuários de demonstração (removidos). Se já existirem no aparelho
+// ou na nuvem, são descartados na abertura e somem da nuvem na sincronização.
+const DEMO_USER_EMAILS = [
+  'admin@mercadinho.com',
+  'func@mercadinho.com',
+  'cliente@mercadinho.com',
+];
+const stripDemoUsers = (list: User[]) =>
+  list.filter((u) => !DEMO_USER_EMAILS.includes(u.email.toLowerCase()));
+
 const formatBRL = (v: number) =>
   v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
@@ -140,7 +150,7 @@ function loadLS<T>(key: string, fallback: T): T {
 }
 
 export default function App() {
-  const [users, setUsers] = useState<User[]>(() => loadLS(LS_KEYS.USERS, INITIAL_USERS));
+  const [users, setUsers] = useState<User[]>(() => stripDemoUsers(loadLS(LS_KEYS.USERS, INITIAL_USERS)));
   const [products, setProducts] = useState<Product[]>(() =>
     loadLS(LS_KEYS.PRODUCTS, INITIAL_PRODUCTS)
   );
@@ -211,7 +221,7 @@ export default function App() {
           setCloudReady(true);
           return;
         }
-        setUsers(cloud.users);
+        setUsers(stripDemoUsers(cloud.users));
         setProducts(cloud.products);
         setOrders(cloud.orders);
         if (cloud.config) setConfig(cloud.config);
@@ -1034,23 +1044,6 @@ export default function App() {
                   </button>
                 </div>
 
-                <div className="border-t border-[#2A2A2A] pt-4">
-                  <p className="text-[11px] font-semibold text-[#8A8A8A] uppercase text-center mb-2">
-                    Acesso Rápido (Teste)
-                  </p>
-                  <div className="grid grid-cols-3 gap-2">
-                    {users.slice(0, 3).map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => setCurrentUser(u)}
-                        className="text-xs border border-[#333333] rounded-lg py-2 px-1 hover:bg-[#1F1F1F] font-medium text-[#D4D4D4]"
-                      >
-                        {u.role === 'ADMIN' ? 'Admin' : u.role === 'USER' ? 'Usuário' : 'Cliente'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
               </form>
             </div>
           )}

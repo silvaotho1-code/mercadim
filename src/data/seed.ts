@@ -19,47 +19,7 @@ export const INITIAL_CONFIG: StoreConfig = {
   },
 };
 
-export const INITIAL_USERS: User[] = [
-  {
-    id: 'usr-admin-1',
-    codigo: 'ADM-0001',
-    role: 'ADMIN',
-    docType: 'CPF',
-    documento: '000.000.000-01',
-    nome: 'Administrador',
-    telefone: '(37) 99999-0001',
-    email: 'admin@mercadinho.com',
-    senha: '123',
-    biometriaAtiva: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr-func-1',
-    codigo: 'FUN-0001',
-    role: 'USER',
-    docType: 'CPF',
-    documento: '000.000.000-02',
-    nome: 'Atendente Balcão',
-    telefone: '(37) 99999-0002',
-    email: 'func@mercadinho.com',
-    senha: '123',
-    biometriaAtiva: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: 'usr-cli-1',
-    codigo: 'CLI-0001',
-    role: 'CLIENT',
-    docType: 'CPF',
-    documento: '000.000.000-03',
-    nome: 'Cliente Teste',
-    telefone: '(37) 99999-0003',
-    email: 'cliente@mercadinho.com',
-    senha: '123',
-    biometriaAtiva: false,
-    createdAt: new Date().toISOString(),
-  },
-];
+export const INITIAL_USERS: User[] = [];
 
 export const INITIAL_PRODUCTS: Product[] = [
   // Assados e Carnes
