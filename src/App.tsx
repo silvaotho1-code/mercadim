@@ -44,72 +44,43 @@ import {
   User,
   UserRole,
 } from './types';
-import { INITIAL_CONFIG, INITIAL_PRODUCTS, INITIAL_USERS } from './data/seed';
+import { INITIAL_CONFIG, INITIAL_PRODUCTS } from './data/seed';
 import {
-  cashToRow,
+  deleteProductRow,
   isCloudConfigured,
-  loadAllFromCloud,
-  orderToRow,
-  productToRow,
-  pushChanges,
-  pushConfig,
-  userToRow,
+  loadAll,
+  rpc,
+  saveConfigRow,
+  saveProductRows,
+  supabase,
+  updateUserRow,
 } from './lib/supabase';
-import {
-  Snapshot,
-  cashTotalsOf,
-  combineCash,
-  combineProduct,
-  fingerprint,
-  mergeCollection,
-  snapEntry,
-} from './lib/merge';
-import { checkPassword, hashPassword, isHashed } from './lib/password';
 import { compressImage } from './lib/image';
 
-const LS_KEYS = {
-  USERS: 'mercadinho_users_v1',
-  PRODUCTS: 'mercadinho_products_v1',
-  ORDERS: 'mercadinho_orders_v1',
-  CONFIG: 'mercadim_config_v2',
-  CASH: 'mercadinho_cash_v1',
-  CASH_HISTORY: 'mercadinho_cash_history_v1',
-  SESSION: 'mercadinho_session_v1',
-  SNAPSHOT: 'mercadim_sync_snapshot_v1',
-};
-
-const SYNC_INTERVAL_MS = 15000;
-
-interface SyncSnapshot {
-  users: Snapshot;
-  products: Snapshot;
-  orders: Snapshot;
-  cash: Snapshot;
-  config: string;
-}
-const EMPTY_SNAPSHOT: SyncSnapshot = { users: {}, products: {}, orders: {}, cash: {}, config: '' };
-
-function saveLS(key: string, value: unknown): boolean {
+// Versões antigas guardavam cadastros (com senhas) no aparelho: apaga.
+[
+  'mercadinho_users_v1', 'mercadinho_products_v1', 'mercadinho_orders_v1', 'mercadim_config_v2',
+  'mercadinho_cash_v1', 'mercadinho_cash_history_v1', 'mercadinho_session_v1', 'mercadim_sync_snapshot_v1',
+].forEach((k) => {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
+    localStorage.removeItem(k);
   } catch {
-    return false;
+    /* sem armazenamento */
   }
-}
+});
 
-// Número do pedido com sufixo, para dois aparelhos não gerarem o mesmo.
-const orderSuffix = () => Math.random().toString(36).slice(2, 4).toUpperCase();
+const newId = (prefix: string) =>
+  `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
-// E-mails dos usuários de demonstração (removidos). Se já existirem no aparelho
-// ou na nuvem, são descartados na abertura e somem da nuvem na sincronização.
-const DEMO_USER_EMAILS = [
-  'admin@mercadinho.com',
-  'func@mercadinho.com',
-  'cliente@mercadinho.com',
-];
-const stripDemoUsers = (list: User[]) =>
-  list.filter((u) => !DEMO_USER_EMAILS.includes(u.email.toLowerCase()));
+const authMessage = (msg: string) => {
+  if (/invalid login/i.test(msg)) return 'E-mail ou senha incorretos.';
+  if (/already registered|already exists/i.test(msg)) return 'Esse e-mail já tem cadastro.';
+  if (/password/i.test(msg)) return 'A senha precisa ter pelo menos 6 caracteres.';
+  if (/not confirmed/i.test(msg)) return 'E-mail ainda não confirmado.';
+  if (/rate limit/i.test(msg)) return 'Muitas tentativas. Aguarde um pouco.';
+  if (/fetch|network/i.test(msg)) return 'Sem conexão com a internet.';
+  return msg;
+};
 
 const formatBRL = (v: number) =>
   v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
@@ -173,188 +144,83 @@ const STATUS_BADGE: Record<OrderStatus, string> = {
   CANCELADO: 'bg-red-100 text-red-700',
 };
 
-function loadLS<T>(key: string, fallback: T): T {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
-  } catch {
-    return fallback;
-  }
-}
-
 export default function App() {
-  const [users, setUsers] = useState<User[]>(() => stripDemoUsers(loadLS(LS_KEYS.USERS, INITIAL_USERS)));
-  const [products, setProducts] = useState<Product[]>(() =>
-    loadLS(LS_KEYS.PRODUCTS, INITIAL_PRODUCTS)
-  );
-  const [orders, setOrders] = useState<Order[]>(() => loadLS(LS_KEYS.ORDERS, []));
-  const [config, setConfig] = useState<StoreConfig>(() =>
-    loadLS(LS_KEYS.CONFIG, INITIAL_CONFIG)
-  );
-  const [cashRegister, setCashRegister] = useState<CashRegister | null>(() =>
-    loadLS(LS_KEYS.CASH, null)
-  );
-  const [cashHistory, setCashHistory] = useState<CashRegister[]>(() =>
-    loadLS(LS_KEYS.CASH_HISTORY, [])
-  );
-  const [currentUser, setCurrentUser] = useState<User | null>(() =>
-    loadLS(LS_KEYS.SESSION, null)
-  );
+  const [users, setUsers] = useState<User[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [config, setConfig] = useState<StoreConfig>(INITIAL_CONFIG);
+  const [cashRegister, setCashRegister] = useState<CashRegister | null>(null);
+  const [cashHistory, setCashHistory] = useState<CashRegister[]>([]);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionChecked, setSessionChecked] = useState(!isCloudConfigured);
+  const [loaded, setLoaded] = useState(false);
+  const [online, setOnline] = useState(true);
+  const currentUser = users.find((u) => u.id === sessionId) ?? null;
 
-  // Supabase: Online (nuvem) ou Modo local (só o aparelho).
-  const [online, setOnline] = useState(false);
-  const [cloudReady, setCloudReady] = useState(false);
+  const requestSeq = useRef(0);
+  const pendingConfig = useRef<number | null>(null);
+  const seeded = useRef(false);
 
-  // O aparelho salva sempre no local; a nuvem é sincronizada em seguida.
-  const [storageFull, setStorageFull] = useState(false);
-  const [syncError, setSyncError] = useState(false);
   useEffect(() => {
-    const ok = [
-      saveLS(LS_KEYS.USERS, users),
-      saveLS(LS_KEYS.PRODUCTS, products),
-      saveLS(LS_KEYS.ORDERS, orders),
-      saveLS(LS_KEYS.CONFIG, config),
-      saveLS(LS_KEYS.CASH, cashRegister),
-      saveLS(LS_KEYS.CASH_HISTORY, cashHistory),
-      saveLS(LS_KEYS.SESSION, currentUser),
-    ].every(Boolean);
-    setStorageFull(!ok);
-  }, [users, products, orders, config, cashRegister, cashHistory, currentUser]);
-
-  const stateRef = useRef({ users, products, orders, config, cashRegister, cashHistory });
-  stateRef.current = { users, products, orders, config, cashRegister, cashHistory };
-  const syncing = useRef(false);
-  const syncAgain = useRef(false);
-
-  const syncNow = useCallback(async () => {
-    if (!isCloudConfigured) return;
-    if (syncing.current) {
-      syncAgain.current = true;
-      return;
-    }
-    syncing.current = true;
-    try {
-      do {
-        syncAgain.current = false;
-        const cloud = await loadAllFromCloud();
-        // Daqui até aplicar não há espera: nada digitado agora se perde.
-        const local = stateRef.current;
-        const snap = loadLS<SyncSnapshot>(LS_KEYS.SNAPSHOT, EMPTY_SNAPSHOT);
-        const cloudHasProducts = cloud.products.length > 0;
-        const u = mergeCollection(local.users, cloud.users, snap.users);
-        u.merged = stripDemoUsers(u.merged);
-        const demoIds = cloud.users.filter((x) => !stripDemoUsers([x]).length).map((x) => x.id);
-        u.remove = [...new Set([...u.remove, ...demoIds])];
-        u.upload = stripDemoUsers(u.upload);
-        const p = mergeCollection(local.products, cloud.products, snap.products, {
-          combine: combineProduct,
-          // Aparelho novo não recria os produtos de exemplo na nuvem já em uso.
-          skipNew: (r) => cloudHasProducts && INITIAL_PRODUCTS.some((i) => i.id === r.id),
-        });
-        const o = mergeCollection(local.orders, cloud.orders, snap.orders);
-        o.merged.sort((x, y) => Date.parse(y.createdAt) - Date.parse(x.createdAt));
-        const localCash = [...(local.cashRegister ? [local.cashRegister] : []), ...local.cashHistory];
-        const cloudCash = [...(cloud.cashRegister ? [cloud.cashRegister] : []), ...cloud.cashHistory];
-        const c = mergeCollection(localCash, cloudCash, snap.cash, {
-          combine: combineCash,
-        });
-
-        let nextConfig = local.config;
-        let uploadConfig = false;
-        const configChanged = snap.config !== '' && fingerprint(local.config) !== snap.config;
-        if (cloud.config && !configChanged) nextConfig = cloud.config;
-        else uploadConfig = !cloud.config || fingerprint(cloud.config) !== fingerprint(local.config);
-
-        const open = c.merged
-          .filter((r) => r.aberto)
-          .sort((x, y) => Date.parse(y.abertoEm) - Date.parse(x.abertoEm))[0] ?? null;
-        const history = c.merged
-          .filter((r) => r !== open)
-          .sort((x, y) => Date.parse(y.fechadoEm ?? y.abertoEm) - Date.parse(x.fechadoEm ?? x.abertoEm));
-
-        const next: SyncSnapshot = {
-          users: u.snapshot,
-          products: p.snapshot,
-          orders: o.snapshot,
-          cash: c.snapshot,
-          config: cloud.config ? fingerprint(cloud.config) : '',
-        };
-        saveLS(LS_KEYS.SNAPSHOT, next);
-
-        // Só atualiza a tela quando algo mudou de verdade.
-        const same = (x: unknown, y: unknown) => fingerprint(x) === fingerprint(y);
-        if (!same(u.merged, local.users)) setUsers(u.merged);
-        if (!same(p.merged, local.products)) setProducts(p.merged);
-        if (!same(o.merged, local.orders)) setOrders(o.merged);
-        if (!same(nextConfig, local.config)) setConfig(nextConfig);
-        if (!same(open, local.cashRegister)) setCashRegister(open);
-        if (!same(history, local.cashHistory)) setCashHistory(history);
-        stateRef.current = {
-          users: u.merged, products: p.merged, orders: o.merged,
-          config: nextConfig, cashRegister: open, cashHistory: history,
-        };
-        setCurrentUser((me) => {
-          if (!me) return me;
-          const fresh = u.merged.find((x) => x.id === me.id) ?? null;
-          return fresh && same(fresh, me) ? me : fresh;
-        });
-
-        // Envia o que mudou. Se falhar, continua pendente e tenta de novo.
-        await pushChanges('users', u.upload, u.remove, userToRow);
-        u.upload.forEach((r) => (next.users[r.id] = snapEntry(r)));
-        u.remove.forEach((id) => delete next.users[id]);
-        await pushChanges('products', p.upload, p.remove, productToRow);
-        p.upload.forEach((r) => (next.products[r.id] = snapEntry(r)));
-        p.remove.forEach((id) => delete next.products[id]);
-        saveLS(LS_KEYS.SNAPSHOT, next);
-        await pushChanges('orders', o.upload, o.remove, orderToRow);
-        o.upload.forEach((r) => (next.orders[r.id] = snapEntry(r)));
-        o.remove.forEach((id) => delete next.orders[id]);
-        await pushChanges('cash_registers', c.upload, c.remove, cashToRow);
-        c.upload.forEach((r) => (next.cash[r.id] = snapEntry(r)));
-        c.remove.forEach((id) => delete next.cash[id]);
-        if (uploadConfig) {
-          await pushConfig(nextConfig);
-          next.config = fingerprint(nextConfig);
-        }
-        saveLS(LS_KEYS.SNAPSHOT, next);
-      } while (syncAgain.current);
-      setOnline(true);
-      setSyncError(false);
-    } catch (err) {
-      console.error('Falha ao sincronizar', err);
-      setOnline(false);
-      setSyncError(true);
-    } finally {
-      syncing.current = false;
-      setCloudReady(true);
-    }
+    if (!supabase) return;
+    supabase.auth.getSession().then(({ data }) => {
+      setSessionId(data.session?.user.id ?? null);
+      setSessionChecked(true);
+    });
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      setSessionId(session?.user.id ?? null);
+    });
+    return () => data.subscription.unsubscribe();
   }, []);
 
-  // Sincroniza na abertura, a cada 15 s, ao voltar a internet e ao voltar para o app.
+  const refresh = useCallback(async () => {
+    if (!sessionId) return;
+    const seq = ++requestSeq.current;
+    try {
+      const d = await loadAll();
+      if (seq !== requestSeq.current) return; // chegou depois de um pedido mais novo
+      setUsers(d.users);
+      setProducts(d.products);
+      setOrders(d.orders);
+      if (d.config && pendingConfig.current === null) setConfig(d.config);
+      setCashRegister(d.cashRegister);
+      setCashHistory(d.cashHistory);
+      setOnline(true);
+      setLoaded(true);
+      // Banco novo, sem produtos: o Administrador carrega o cardápio inicial.
+      const isFirstAdmin = d.users.some((u) => u.id === sessionId && u.role === 'ADMIN');
+      if (isFirstAdmin && d.products.length === 0 && !seeded.current) {
+        seeded.current = true;
+        await saveProductRows(INITIAL_PRODUCTS);
+        if (!d.config) await saveConfigRow(INITIAL_CONFIG);
+      }
+    } catch (err) {
+      console.error(err);
+      setOnline(false);
+    }
+  }, [sessionId]);
+
   useEffect(() => {
-    if (!isCloudConfigured) {
-      setCloudReady(true);
+    if (!sessionId) {
+      requestSeq.current++;
+      setLoaded(false);
+      setUsers([]);
+      setOrders([]);
+      setCashRegister(null);
+      setCashHistory([]);
       return;
     }
-    syncNow();
-    const timer = setInterval(syncNow, SYNC_INTERVAL_MS);
-    const onVisible = () => document.visibilityState === 'visible' && syncNow();
-    window.addEventListener('online', syncNow);
+    refresh();
+    const timer = setInterval(refresh, 15000);
+    const onVisible = () => document.visibilityState === 'visible' && refresh();
+    window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       clearInterval(timer);
-      window.removeEventListener('online', syncNow);
+      window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [syncNow]);
-
-  // Sincroniza logo depois de qualquer alteração.
-  useEffect(() => {
-    if (!cloudReady) return;
-    const t = setTimeout(syncNow, 600);
-    return () => clearTimeout(t);
-  }, [users, products, orders, config, cashRegister, cashHistory, cloudReady, syncNow]);
+  }, [sessionId, refresh]);
 
   // Toast
   const [toast, setToast] = useState<string | null>(null);
@@ -363,10 +229,41 @@ export default function App() {
     setTimeout(() => setToast(null), 3500);
   };
 
+  // Executa uma ação no banco, mostra o erro (se houver) e recarrega a tela.
+  const busy = useRef(false);
+  const run = async (action: () => Promise<unknown>): Promise<boolean> => {
+    if (busy.current) return false;
+    busy.current = true;
+    try {
+      await action();
+      return true;
+    } catch (err) {
+      showToast(authMessage((err as Error).message));
+      return false;
+    } finally {
+      busy.current = false;
+      await refresh();
+    }
+  };
+
+  // Configurações: mostra na hora e grava quando parar de digitar.
+  const updateConfig = (next: StoreConfig) => {
+    setConfig(next);
+    if (pendingConfig.current !== null) window.clearTimeout(pendingConfig.current);
+    pendingConfig.current = window.setTimeout(async () => {
+      try {
+        await saveConfigRow(next);
+      } catch (err) {
+        showToast(authMessage((err as Error).message));
+      }
+      pendingConfig.current = null;
+    }, 800);
+  };
+
   // Auth UI — telas separadas: abertura (Cadastre / Entre),
   // escolha de perfil no cadastro e formulário por perfil.
   const [authScreen, setAuthScreen] = useState<
-    'WELCOME' | 'LOGIN' | 'REGISTER_ROLES' | 'REGISTER_FORM'
+    'WELCOME' | 'LOGIN' | 'REGISTER_FORM'
   >('WELCOME');
   const [loginInput, setLoginInput] = useState('');
   const [loginPass, setLoginPass] = useState('');
@@ -516,75 +413,67 @@ export default function App() {
       .catch(() => showToast('Não foi possível ler essa imagem.'));
   };
 
-  // Auth
-  // Cadastro público: só Cliente. Administrador apenas quando ainda não existe nenhum
-  // (primeiro acesso). Funcionários são criados pelo Administrador em "Cadastros".
-  const canCreateAdmin =
-    cloudReady && (!isCloudConfigured || online) && !users.some((u) => u.role === 'ADMIN');
-
+  // Auth (Supabase). Todo cadastro novo é de Cliente; o Administrador muda o tipo depois.
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const typed = loginInput.trim().toLowerCase();
-    const digits = typed.replace(/\D/g, '');
-    const candidates = users.filter(
-      (u) =>
-        u.email.toLowerCase() === typed ||
-        u.codigo.toLowerCase() === typed ||
-        (digits.length >= 11 && u.documento.replace(/\D/g, '') === digits)
-    );
-    let found: User | undefined;
-    for (const u of candidates) {
-      if (await checkPassword(loginPass, u.senha)) {
-        found = u;
-        break;
-      }
-    }
-    if (!found) {
-      showToast('E-mail, código ou senha incorretos.');
+    if (!supabase) return;
+    const { error } = await supabase.auth.signInWithPassword({
+      email: loginInput.trim(),
+      password: loginPass,
+    });
+    if (error) {
+      showToast(authMessage(error.message));
       return;
     }
-    if (!isHashed(found.senha)) {
-      const senha = await hashPassword(loginPass);
-      found = { ...found, senha };
-      const updated = found;
-      setUsers((prev) => prev.map((u) => (u.id === updated.id ? updated : u)));
-    }
     setLoginPass('');
-    setCurrentUser(found);
-    showToast(`Bem-vindo(a), ${found.nome}!`);
   };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!regForm.nome.trim() || !regForm.documento.trim() || !regForm.senha.trim()) {
-      showToast('Preencha nome, documento e senha.');
+    if (!supabase) return;
+    if (!regForm.nome.trim() || !regForm.documento.trim() || !regForm.email.trim()) {
+      showToast('Preencha nome, documento e e-mail.');
       return;
     }
-    if (regForm.role !== 'CLIENT' && !(regForm.role === 'ADMIN' && canCreateAdmin)) {
-      showToast('Esse perfil só pode ser criado pelo Administrador.');
+    if (regForm.senha.length < 6) {
+      showToast('A senha precisa ter pelo menos 6 caracteres.');
       return;
     }
-    const senha = await hashPassword(regForm.senha);
-    const prefix = regForm.role === 'ADMIN' ? 'ADM' : 'CLI';
-    const newUser: User = {
-      id: `usr-${Date.now()}`,
-      codigo: genCode(prefix, users),
-      role: regForm.role,
-      docType: regForm.docType,
-      documento: regForm.documento,
-      nome: regForm.nome,
-      razaoSocial: regForm.docType === 'CNPJ' ? regForm.razaoSocial : undefined,
-      nomeFantasia: regForm.docType === 'CNPJ' ? regForm.nomeFantasia : undefined,
-      telefone: regForm.telefone,
-      email: regForm.email || `${prefix.toLowerCase()}-${Date.now()}@mercadinho.com`,
-      senha,
-      foto: regForm.foto || undefined,
-      biometriaAtiva: regForm.biometriaAtiva,
-      createdAt: new Date().toISOString(),
-    };
-    setUsers((prev) => [...prev, newUser]);
-    setCurrentUser(newUser);
-    showToast(`Cadastro criado! Seu código: ${newUser.codigo}`);
+    const { data, error } = await supabase.auth.signUp({
+      email: regForm.email.trim(),
+      password: regForm.senha,
+      options: {
+        data: {
+          nome: regForm.nome.trim(),
+          documento: regForm.documento,
+          docType: regForm.docType,
+          razaoSocial: regForm.docType === 'CNPJ' ? regForm.razaoSocial : '',
+          nomeFantasia: regForm.docType === 'CNPJ' ? regForm.nomeFantasia : '',
+          telefone: regForm.telefone,
+        },
+      },
+    });
+    if (error) {
+      showToast(authMessage(error.message));
+      return;
+    }
+    if (!data.session) {
+      showToast('Cadastro criado. Confirme o e-mail para entrar.');
+      return;
+    }
+    if (regForm.foto) {
+      await updateUserRow(data.session.user.id, { foto: regForm.foto }).catch(() => {});
+    }
+    setRegForm((f) => ({ ...f, senha: '', foto: '' }));
+    showToast('Cadastro criado!');
+  };
+
+  const handleLogout = async () => {
+    await supabase?.auth.signOut();
+    setSessionId(null);
+    setCart([]);
+    setPdvCart([]);
+    setAuthScreen('WELCOME');
   };
 
   // Cart
@@ -630,58 +519,24 @@ export default function App() {
     [cart]
   );
 
-  const finalizeOrder = () => {
+  const orderId = useRef(newId('ord'));
+  const finalizeOrder = async () => {
     if (!currentUser || cart.length === 0) return;
-    // Validate stock again
-    for (const item of cart) {
-      const prod = products.find((p) => p.id === item.productId);
-      if (!prod || item.quantidade > prod.estoque) {
-        showToast(`Estoque alterado para ${item.nome}. Ajuste seu carrinho.`);
-        return;
-      }
-    }
-
-    const num = `#${String(orders.length + 1).padStart(4, '0')}-${orderSuffix()}`;
-    const initialStatus: OrderStatus =
-      checkoutPayment === 'PIX' ? 'AGUARDANDO_COMPROVANTE_PIX' : 'EM_SEPARACAO';
-
     const changeForNum = needChange ? parseFloat(changeFor.replace(',', '.')) || 0 : 0;
-
-    const newOrder: Order = {
-      id: `ord-${Date.now()}`,
-      numero: num,
-      clienteId: currentUser.id,
-      clienteNome: currentUser.nome,
-      clienteTelefone: currentUser.telefone,
-      itens: cart,
-      total: Number(cartTotal.toFixed(2)),
-      formaPagamento: checkoutPayment,
-      status: initialStatus,
-      horarioRetirada: pickupTime || 'Imediato',
-      observacoes: orderObs,
-      precisaTroco: checkoutPayment === 'DINHEIRO' ? needChange : false,
-      trocoPara: checkoutPayment === 'DINHEIRO' && needChange ? changeForNum : undefined,
-      valorTrocoCalculado:
-        checkoutPayment === 'DINHEIRO' && needChange && changeForNum > cartTotal
-          ? Number((changeForNum - cartTotal).toFixed(2))
-          : undefined,
-      notificacaoClienteLida: true,
-      notificacaoStaffLida: initialStatus === 'AGUARDANDO_COMPROVANTE_PIX',
-      origem: 'APP',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    // Deduct stock immediately
-    setProducts((prev) =>
-      prev.map((p) => {
-        const ordered = cart.find((c) => c.productId === p.id);
-        if (!ordered) return p;
-        return { ...p, estoque: Math.max(0, Number((p.estoque - ordered.quantidade).toFixed(3))) };
-      })
-    );
-
-    setOrders((prev) => [newOrder, ...prev]);
+    let num = '';
+    const ok = await run(async () => {
+      num = (await rpc('create_order', {
+        p_id: orderId.current,
+        p_itens: cart.map((c) => ({ productId: c.productId, quantidade: c.quantidade })),
+        p_pagamento: checkoutPayment,
+        p_horario: pickupTime,
+        p_obs: orderObs,
+        p_precisa_troco: checkoutPayment === 'DINHEIRO' && needChange,
+        p_troco_para: needChange ? changeForNum : null,
+      })) as string;
+    });
+    if (!ok) return;
+    orderId.current = newId('ord');
     setCart([]);
     setOrderObs('');
     setNeedChange(false);
@@ -690,102 +545,29 @@ export default function App() {
     setActiveTab('MEUS_PEDIDOS');
     showToast(
       checkoutPayment === 'PIX'
-        ? `Pedido ${num} criado! Envie o comprovante PIX para liberar a separação.`
+        ? `Pedido ${num} criado! Envie o comprovante PIX.`
         : `Pedido ${num} enviado para separação!`
     );
   };
 
-  const attachPixReceipt = (orderId: string, b64: string) => {
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              comprovantePix: b64,
-              notificacaoStaffLida: false,
-              updatedAt: new Date().toISOString(),
-            }
-          : o
-      )
-    );
-    showToast('Comprovante enviado! Aguarde a loja confirmar o pagamento.');
+  const attachPixReceipt = async (id: string, b64: string) => {
+    if (await run(() => rpc('attach_receipt', { p_order_id: id, p_data: b64 })))
+      showToast('Comprovante enviado! Aguarde a loja confirmar o pagamento.');
   };
 
-  const updateOrderStatus = (orderId: string, status: OrderStatus) => {
-    const target = orders.find((o) => o.id === orderId);
-    if (!target) return;
-
-    // Pedido do app finalizado entra no caixa.
-    if (status === 'FINALIZADO' && target.origem === 'APP' && target.status !== 'FINALIZADO') {
-      if (!cashRegister) {
-        showToast('Abra o caixa (Venda no Balcão) antes de finalizar o pedido.');
-        return;
-      }
-      const movId = `mov-${target.id}`;
-      if (!cashRegister.movimentacoes.some((m) => m.id === movId)) {
-        setCashRegister({
-          ...cashRegister,
-          movimentacoes: [
-            {
-              id: movId,
-              tipo: 'VENDA',
-              descricao: `Pedido App ${target.numero}`,
-              valor: target.total,
-              formaPagamento: target.formaPagamento,
-              createdAt: new Date().toISOString(),
-            },
-            ...cashRegister.movimentacoes,
-          ],
-        });
-      }
-    }
-
-    // Refund stock if cancelled
-    if (status === 'CANCELADO' && target.status !== 'CANCELADO') {
-      setProducts((prev) =>
-        prev.map((p) => {
-          const item = target.itens.find((i) => i.productId === p.id);
-          if (!item) return p;
-          return { ...p, estoque: Number((p.estoque + item.quantidade).toFixed(3)) };
-        })
-      );
-    }
-
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              status,
-              notificacaoClienteLida: status === 'PRONTO_RETIRADA' ? false : o.notificacaoClienteLida,
-              notificacaoStaffLida: true,
-              updatedAt: new Date().toISOString(),
-            }
-          : o
-      )
-    );
-    showToast(`Status do pedido ${target.numero} atualizado para: ${STATUS_LABEL[status]}`);
+  const updateOrderStatus = async (id: string, status: OrderStatus) => {
+    if (await run(() => rpc('set_order_status', { p_order_id: id, p_status: status })))
+      showToast(`Pedido atualizado: ${STATUS_LABEL[status]}`);
   };
 
-  const setOrderChangeValue = (orderId: string) => {
-    const val = parseFloat((trocoInputs[orderId] || '0').replace(',', '.'));
+  const setOrderChangeValue = async (id: string) => {
+    const val = parseFloat((trocoInputs[id] || '0').replace(',', '.'));
     if (isNaN(val) || val < 0) {
       showToast('Informe um valor de troco válido.');
       return;
     }
-    setOrders((prev) =>
-      prev.map((o) =>
-        o.id === orderId
-          ? {
-              ...o,
-              valorTrocoCalculado: Number(val.toFixed(2)),
-              notificacaoClienteLida: false,
-              updatedAt: new Date().toISOString(),
-            }
-          : o
-      )
-    );
-    showToast('Valor do troco enviado para o cliente!');
+    if (await run(() => rpc('set_order_change', { p_order_id: id, p_valor: val })))
+      showToast('Valor do troco enviado para o cliente!');
   };
 
   // Admin Product CRUD
@@ -821,7 +603,7 @@ export default function App() {
     setProductModalOpen(true);
   };
 
-  const saveProduct = (e: React.FormEvent) => {
+  const saveProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!prodForm.nome.trim() || !prodForm.preco) return;
     const data = {
@@ -835,29 +617,26 @@ export default function App() {
       ativo: prodForm.ativo,
       foto: prodForm.foto || undefined,
     };
-    if (editingProductId) {
-      setProducts((prev) =>
-        prev.map((p) => (p.id === editingProductId ? { ...p, ...data } : p))
-      );
-      showToast('Produto atualizado!');
-    } else {
-      const newProd: Product = {
-        id: `p-${Date.now()}`,
-        codigo: genCode(categoryPrefix(prodForm.categoria), products, 3),
-        ...data,
-        createdAt: new Date().toISOString(),
-      };
-      setProducts((prev) => [newProd, ...prev]);
-      showToast('Produto cadastrado!');
-    }
+    const current = products.find((p) => p.id === editingProductId);
+    const row: Product = current
+      ? { ...current, ...data }
+      : {
+          id: newId('p'),
+          codigo: genCode(categoryPrefix(prodForm.categoria), products, 3),
+          ...data,
+          createdAt: new Date().toISOString(),
+        };
+    if (!(await run(() => saveProductRows([row])))) return;
+    showToast(current ? 'Produto atualizado!' : 'Produto cadastrado!');
     setProductModalOpen(false);
   };
 
-  const deleteProduct = (p: Product) => {
+  const deleteProduct = async (p: Product) => {
     if (!window.confirm(`Tem certeza que deseja excluir "${p.nome}"?`)) return;
-    setProducts((prev) => prev.filter((item) => item.id !== p.id));
-    showToast('Produto excluído.');
+    if (await run(() => deleteProductRow(p.id))) showToast('Produto excluído.');
   };
+
+  const toggleProduct = (p: Product) => run(() => saveProductRows([{ ...p, ativo: !p.ativo }]));
 
   // Admin User CRUD
   const openEditUser = (u: User) => {
@@ -880,81 +659,58 @@ export default function App() {
 
   const saveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUserId && userForm.senha.length < 4) {
-      showToast('Informe uma senha com pelo menos 4 caracteres.');
-      return;
-    }
-    const newHash = userForm.senha ? await hashPassword(userForm.senha) : null;
-    if (editingUserId) {
-      setUsers((prev) =>
-        prev.map((u) =>
-          u.id === editingUserId ? { ...u, ...userForm, senha: newHash ?? u.senha } : u
-        )
-      );
-      showToast('Cadastro atualizado!');
-    } else {
-      const prefix = userForm.role === 'ADMIN' ? 'ADM' : userForm.role === 'USER' ? 'FUN' : 'CLI';
-      const newUser: User = {
-        id: `usr-${Date.now()}`,
-        codigo: genCode(prefix, users),
-        ...userForm,
-        senha: newHash as string,
-        createdAt: new Date().toISOString(),
-      };
-      setUsers((prev) => [...prev, newUser]);
-      showToast(`Usuário criado (${newUser.codigo})!`);
-    }
+    if (!editingUserId) return;
+    const id = editingUserId;
+    const ok = await run(() =>
+      updateUserRow(id, {
+        role: userForm.role,
+        doc_type: userForm.docType,
+        documento: userForm.documento,
+        nome: userForm.nome,
+        telefone: userForm.telefone,
+      })
+    );
+    if (!ok) return;
+    showToast('Cadastro atualizado!');
     setUserModalOpen(false);
   };
 
-  const deleteUser = (u: User) => {
+  const deleteUser = async (u: User) => {
     if (u.id === currentUser?.id) {
       showToast('Você não pode excluir o usuário logado.');
       return;
     }
     if (!window.confirm(`Tem certeza que deseja excluir "${u.nome}"?`)) return;
-    setUsers((prev) => prev.filter((item) => item.id !== u.id));
-    showToast('Cadastro excluído.');
+    if (await run(() => rpc('delete_account', { p_id: u.id }))) showToast('Cadastro excluído.');
   };
 
   // Cash Register (Balcão & Caixa)
-  const openCashRegister = () => {
+  const openCashRegister = async () => {
     const val = parseFloat((pdvOpenAmount || '0').replace(',', '.'));
     if (isNaN(val) || val < 0) {
       showToast('Informe um valor inicial válido.');
       return;
     }
-    const newCash: CashRegister = {
-      id: `cx-${Date.now()}`,
-      aberto: true,
-      operadorNome: currentUser?.nome || 'Operador',
-      valorInicial: val,
-      abertoEm: new Date().toISOString(),
-      movimentacoes: [],
-    };
-    setCashRegister(newCash);
+    if (!(await run(() => rpc('open_cash', { p_valor: val })))) return;
     setPdvOpenAmount('');
     showToast(`Caixa aberto com ${formatBRL(val)}!`);
   };
 
-  const addCashMovement = () => {
+  const addCashMovement = async () => {
     if (!cashRegister) return;
     const val = parseFloat(cashMoveValue.replace(',', '.'));
     if (isNaN(val) || val <= 0) {
       showToast('Informe um valor válido.');
       return;
     }
-    const mov = {
-      id: `mov-${Date.now()}`,
-      tipo: cashMoveType,
-      descricao: cashMoveDesc || (cashMoveType === 'SANGRIA' ? 'Retirada de caixa' : 'Reforço de caixa'),
-      valor: val,
-      createdAt: new Date().toISOString(),
-    };
-    setCashRegister({
-      ...cashRegister,
-      movimentacoes: [mov, ...cashRegister.movimentacoes],
-    });
+    const ok = await run(() =>
+      rpc('cash_move', {
+        p_tipo: cashMoveType,
+        p_valor: val,
+        p_desc: cashMoveDesc || (cashMoveType === 'SANGRIA' ? 'Retirada de caixa' : 'Reforço de caixa'),
+      })
+    );
+    if (!ok) return;
     setCashMoveValue('');
     setCashMoveDesc('');
     showToast(`${cashMoveType === 'SANGRIA' ? 'Sangria' : 'Suprimento'} registrado!`);
@@ -1010,83 +766,72 @@ export default function App() {
     setPdvBarcode('');
   };
 
-  const finishPdvSale = () => {
+  const saleId = useRef(newId('ord'));
+  const finishPdvSale = async () => {
     if (!cashRegister || pdvCart.length === 0) return;
     const total = pdvCart.reduce((s, i) => s + i.precoUnitario * i.quantidade, 0);
-    const num = `#B-${String(orders.length + 1).padStart(3, '0')}-${orderSuffix()}`;
-
-    const mov = {
-      id: `mov-${Date.now()}`,
-      tipo: 'VENDA' as const,
-      descricao: `Venda Balcão ${num}`,
-      valor: Number(total.toFixed(2)),
-      formaPagamento: pdvPayment,
-      createdAt: new Date().toISOString(),
-    };
-
-    const newOrder: Order = {
-      id: `ord-${Date.now()}`,
-      numero: num,
-      clienteId: 'balcao',
-      clienteNome: 'Venda no Balcão',
-      clienteTelefone: '-',
-      itens: pdvCart,
-      total: Number(total.toFixed(2)),
-      formaPagamento: pdvPayment,
-      status: 'FINALIZADO',
-      horarioRetirada: 'Balcão',
-      observacoes: 'Venda presencial',
-      notificacaoClienteLida: true,
-      notificacaoStaffLida: true,
-      origem: 'BALCAO',
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    setProducts((prev) =>
-      prev.map((p) => {
-        const sold = pdvCart.find((c) => c.productId === p.id);
-        if (!sold) return p;
-        return { ...p, estoque: Math.max(0, Number((p.estoque - sold.quantidade).toFixed(3))) };
-      })
-    );
-    setOrders((prev) => [newOrder, ...prev]);
-    setCashRegister({
-      ...cashRegister,
-      movimentacoes: [mov, ...cashRegister.movimentacoes],
+    let num = '';
+    const ok = await run(async () => {
+      num = (await rpc('create_counter_sale', {
+        p_id: saleId.current,
+        p_itens: pdvCart.map((c) => ({ productId: c.productId, quantidade: c.quantidade })),
+        p_pagamento: pdvPayment,
+      })) as string;
     });
+    if (!ok) return;
+    saleId.current = newId('ord');
     setPdvCart([]);
     showToast(`Venda Balcão ${num} finalizada (${formatBRL(total)})!`);
   };
 
-  const cashTotals = useMemo(
-    () =>
-      cashRegister
-        ? cashTotalsOf(cashRegister)
-        : { pix: 0, dinheiro: 0, cartao: 0, sangrias: 0, suprimentos: 0, saldoGaveta: 0 },
-    [cashRegister]
-  );
+  const cashTotals = useMemo(() => {
+    let pix = 0,
+      dinheiro = 0,
+      cartao = 0,
+      sangrias = 0,
+      suprimentos = 0;
+    for (const m of cashRegister?.movimentacoes ?? []) {
+      if (m.tipo === 'VENDA') {
+        if (m.formaPagamento === 'PIX') pix += m.valor;
+        else if (m.formaPagamento === 'DINHEIRO') dinheiro += m.valor;
+        else if (m.formaPagamento === 'CARTAO_CREDITO') cartao += m.valor;
+      } else if (m.tipo === 'SANGRIA') sangrias += m.valor;
+      else if (m.tipo === 'SUPRIMENTO') suprimentos += m.valor;
+    }
+    const saldoGaveta = (cashRegister?.valorInicial ?? 0) + dinheiro + suprimentos - sangrias;
+    return { pix, dinheiro, cartao, sangrias, suprimentos, saldoGaveta };
+  }, [cashRegister]);
 
-  const closeCashRegister = () => {
+  const closeCashRegister = async () => {
     if (!cashRegister) return;
     if (!window.confirm('Deseja realmente fechar o caixa atual?')) return;
-    const closed: CashRegister = {
-      ...cashRegister,
-      aberto: false,
-      fechadoEm: new Date().toISOString(),
-      totalPix: cashTotals.pix,
-      totalDinheiro: cashTotals.dinheiro,
-      totalCartao: cashTotals.cartao,
-      totalSangrias: cashTotals.sangrias,
-      totalSuprimentos: cashTotals.suprimentos,
-      saldoFinalEsperado: cashTotals.saldoGaveta,
-    };
-    setCashHistory((prev) => [closed, ...prev]);
-    setCashRegister(null);
-    showToast('Caixa fechado e salvo no histórico!');
+    if (await run(() => rpc('close_cash'))) showToast('Caixa fechado e salvo no histórico!');
   };
 
   // ==================== LOGIN / REGISTER VIEW ====================
+  if (!isCloudConfigured || !sessionChecked || (sessionId && !currentUser)) {
+    return (
+      <div className="min-h-screen bg-[#0A0A0A] text-white flex flex-col items-center justify-center gap-4 p-6 text-center">
+        <p>
+          {!isCloudConfigured
+            ? 'Supabase não configurado: defina VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY.'
+            : !sessionChecked
+              ? 'Carregando...'
+              : !online
+                ? 'Sem conexão com o servidor. Tentando novamente...'
+                : loaded
+                  ? 'Cadastro não encontrado. Saia e fale com o Administrador.'
+                  : 'Carregando...'}
+        </p>
+        {sessionId && (
+          <button onClick={handleLogout} className="text-[#FF8C1A] underline text-sm">
+            Sair
+          </button>
+        )}
+      </div>
+    );
+  }
+
   if (!currentUser) {
     const roleLabel =
       regForm.role === 'ADMIN'
@@ -1114,7 +859,7 @@ export default function App() {
           {authScreen === 'WELCOME' && (
             <div className="space-y-3">
               <button
-                onClick={() => setAuthScreen('REGISTER_ROLES')}
+                onClick={() => setAuthScreen('REGISTER_FORM')}
                 className="w-full bg-gradient-to-r from-[#FF6A00] to-[#FF3D00] hover:from-[#E85D00] hover:to-[#E63500] text-white font-extrabold py-4 rounded-2xl text-lg shadow-lg shadow-orange-900/40 transition flex items-center justify-center gap-2"
               >
                 <Users className="w-5 h-5" /> Cadastre
@@ -1147,11 +892,12 @@ export default function App() {
               <form onSubmit={handleLogin} className="p-5 space-y-4">
                 <div>
                   <label className="text-xs font-semibold text-[#A3A3A3] uppercase">
-                    E-mail, Código ou CPF/CNPJ
+                    E-mail
                   </label>
                   <input
                     className="w-full mt-1 border border-[#333333] rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6A00]"
-                    placeholder="Seu e-mail, código ou documento"
+                    type="email"
+                    placeholder="Seu e-mail"
                     value={loginInput}
                     onChange={(e) => setLoginInput(e.target.value)}
                   />
@@ -1177,56 +923,12 @@ export default function App() {
             </div>
           )}
 
-          {/* ===== CADASTRE: escolha do perfil ===== */}
-          {authScreen === 'REGISTER_ROLES' && (
-            <div className="bg-[#171717] rounded-2xl shadow-xl overflow-hidden border border-[#2A2A2A]">
-              <div className="flex items-center gap-2 px-4 pt-4">
-                <button
-                  onClick={() => setAuthScreen('WELCOME')}
-                  className="p-2 rounded-xl bg-[#1F1F1F] hover:bg-[#262626] text-[#FF8C1A] transition"
-                  title="Voltar"
-                >
-                  <ArrowLeft className="w-5 h-5" />
-                </button>
-                <h2 className="text-lg font-extrabold text-white">Cadastre-se como:</h2>
-              </div>
-              <div className="p-5 space-y-3">
-                {(
-                  [
-                    { role: 'ADMIN' as UserRole, icon: Settings, title: 'Administrador', desc: 'Gerencia produtos, usuários, caixa e configurações.' },
-                    { role: 'CLIENT' as UserRole, icon: Store, title: 'Cliente', desc: 'Faz pedidos no app e retira no local.' },
-                    { role: 'USER' as UserRole, icon: Users, title: 'Usuário', desc: 'Funcionário: atende pedidos e vende no balcão.' },
-                  ]
-                )
-                  .filter(({ role }) => role === 'CLIENT' || (role === 'ADMIN' && canCreateAdmin))
-                  .map(({ role, icon: Icon, title, desc }) => (
-                  <button
-                    key={role}
-                    onClick={() => {
-                      setRegForm({ ...regForm, role });
-                      setAuthScreen('REGISTER_FORM');
-                    }}
-                    className="w-full flex items-center gap-4 bg-[#1F1F1F] hover:bg-[#241A12] border-2 border-[#2A2A2A] hover:border-[#FF6A00] rounded-2xl p-4 text-left transition"
-                  >
-                    <span className="w-12 h-12 shrink-0 rounded-xl bg-gradient-to-br from-[#FF6A00] to-[#FF3D00] flex items-center justify-center shadow-md shadow-orange-900/40">
-                      <Icon className="w-6 h-6 text-white" />
-                    </span>
-                    <span>
-                      <span className="block font-extrabold text-white text-base">{title}</span>
-                      <span className="block text-xs text-[#A3A3A3] mt-0.5">{desc}</span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* ===== CADASTRE: formulário do perfil escolhido ===== */}
           {authScreen === 'REGISTER_FORM' && (
             <div className="bg-[#171717] rounded-2xl shadow-xl overflow-hidden border border-[#2A2A2A]">
               <div className="flex items-center gap-2 px-4 pt-4">
                 <button
-                  onClick={() => setAuthScreen('REGISTER_ROLES')}
+                  onClick={() => setAuthScreen('WELCOME')}
                   className="p-2 rounded-xl bg-[#1F1F1F] hover:bg-[#262626] text-[#FF8C1A] transition"
                   title="Voltar"
                 >
@@ -1391,26 +1093,15 @@ export default function App() {
                   ? 'bg-green-500/20 text-green-300 border-green-500/40'
                   : 'bg-[#241A12] text-[#FFC46B] border-[#FF6A00]/40'
               }`}
-              title={online ? 'Conectado ao Supabase — sincroniza entre aparelhos' : syncError ? 'Sem conexão — salvo no aparelho, envia quando voltar' : 'Sem Supabase — salva só neste aparelho'}
             >
-              {online ? '● Online' : syncError ? '● Sem conexão' : '● Modo local'}
+              {online ? '● Online' : '● Sem conexão'}
             </span>
 
             {/* Bell Notifications */}
             <button
               onClick={() => {
                 setBellOpen(true);
-                if (isStaff) {
-                  setOrders((prev) => prev.map((o) => ({ ...o, notificacaoStaffLida: true })));
-                } else {
-                  setOrders((prev) =>
-                    prev.map((o) =>
-                      o.clienteId === currentUser.id
-                        ? { ...o, notificacaoClienteLida: true }
-                        : o
-                    )
-                  );
-                }
+                run(() => rpc('mark_read'));
               }}
               className="relative p-2 rounded-xl bg-[#171717]/15 hover:bg-[#171717]/25 transition"
               title="Notificações"
@@ -1435,11 +1126,7 @@ export default function App() {
             )}
 
             <button
-              onClick={() => {
-                setCurrentUser(null);
-                setAuthScreen('WELCOME');
-                setRegForm((f) => ({ ...f, role: 'CLIENT', documento: '', nome: '', email: '', telefone: '', senha: '', foto: '' }));
-              }}
+              onClick={handleLogout}
               className="p-2 rounded-xl bg-[#171717]/15 hover:bg-[#171717]/25 transition"
               title="Sair"
             >
@@ -1546,11 +1233,9 @@ export default function App() {
           activeTab === 'BALCAO' ? 'max-w-none px-3 sm:px-6' : 'max-w-7xl'
         }`}
       >
-        {(storageFull || syncError) && (
+        {!online && (
           <div className="mb-4 bg-red-950 border border-red-500/40 rounded-xl p-3 text-red-200 text-sm">
-            {storageFull
-              ? 'Armazenamento do aparelho cheio: apague fotos antigas.'
-              : 'Sem conexão com a nuvem. Os dados ficam salvos aqui e serão enviados quando voltar.'}
+            Sem conexão. Pedidos e vendas precisam de internet.
           </div>
         )}
 
@@ -2357,13 +2042,7 @@ export default function App() {
                       </td>
                       <td className="p-3">
                         <button
-                          onClick={() =>
-                            setProducts((prev) =>
-                              prev.map((item) =>
-                                item.id === p.id ? { ...item, ativo: !item.ativo } : item
-                              )
-                            )
-                          }
+                          onClick={() => toggleProduct(p)}
                           className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
                             p.ativo ? 'bg-emerald-100 text-emerald-800' : 'bg-[#262626] text-[#A3A3A3]'
                           }`}
@@ -2400,28 +2079,9 @@ export default function App() {
           <div className="space-y-4">
             <div className="flex justify-between items-center">
               <h2 className="text-lg font-bold">Cadastros ({users.length})</h2>
-              <button
-                onClick={() => {
-                  setEditingUserId(null);
-                  setUserForm({
-                    role: 'CLIENT',
-                    docType: 'CPF',
-                    documento: '',
-                    nome: '',
-                    razaoSocial: '',
-                    nomeFantasia: '',
-                    telefone: '',
-                    email: '',
-                    senha: '',
-                    foto: '',
-                    biometriaAtiva: false,
-                  });
-                  setUserModalOpen(true);
-                }}
-                className="bg-[#FF6A00] text-white px-4 py-2 rounded-xl text-sm font-semibold flex items-center gap-1"
-              >
-                <Plus className="w-4 h-4" /> Novo Cadastro
-              </button>
+              <p className="text-xs text-[#8A8A8A]">
+                Funcionário: a pessoa se cadastra no app e você muda o tipo aqui.
+              </p>
             </div>
 
             <div className="bg-[#171717] rounded-2xl border overflow-x-auto">
@@ -2472,7 +2132,7 @@ export default function App() {
                 <input
                   className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                   value={config.nomeLoja}
-                  onChange={(e) => setConfig({ ...config, nomeLoja: e.target.value })}
+                  onChange={(e) => updateConfig({ ...config, nomeLoja: e.target.value })}
                 />
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -2481,7 +2141,7 @@ export default function App() {
                   <select
                     className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                     value={config.tipoChavePix}
-                    onChange={(e) => setConfig({ ...config, tipoChavePix: e.target.value })}
+                    onChange={(e) => updateConfig({ ...config, tipoChavePix: e.target.value })}
                   >
                     <option value="CNPJ">CNPJ</option>
                     <option value="CPF">CPF</option>
@@ -2495,7 +2155,7 @@ export default function App() {
                   <input
                     className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                     value={config.chavePix}
-                    onChange={(e) => setConfig({ ...config, chavePix: e.target.value })}
+                    onChange={(e) => updateConfig({ ...config, chavePix: e.target.value })}
                   />
                 </div>
               </div>
@@ -2504,7 +2164,7 @@ export default function App() {
                 <input
                   className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                   value={config.nomeRecebedorPix}
-                  onChange={(e) => setConfig({ ...config, nomeRecebedorPix: e.target.value })}
+                  onChange={(e) => updateConfig({ ...config, nomeRecebedorPix: e.target.value })}
                 />
               </div>
               <div>
@@ -2512,7 +2172,7 @@ export default function App() {
                 <input
                   className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                   value={config.whatsappLoja}
-                  onChange={(e) => setConfig({ ...config, whatsappLoja: e.target.value })}
+                  onChange={(e) => updateConfig({ ...config, whatsappLoja: e.target.value })}
                 />
               </div>
               <div>
@@ -2520,7 +2180,7 @@ export default function App() {
                 <input
                   className="w-full border rounded-lg px-3 py-2 text-sm mt-1"
                   value={config.enderecoRetirada}
-                  onChange={(e) => setConfig({ ...config, enderecoRetirada: e.target.value })}
+                  onChange={(e) => updateConfig({ ...config, enderecoRetirada: e.target.value })}
                 />
               </div>
               <button
@@ -2549,7 +2209,7 @@ export default function App() {
                   <button
                     key={k}
                     onClick={() =>
-                      setConfig({
+                      updateConfig({
                         ...config,
                         visibility: { ...config.visibility, [k]: !enabled },
                       })
@@ -2885,20 +2545,6 @@ export default function App() {
               placeholder="Telefone"
               value={userForm.telefone}
               onChange={(e) => setUserForm({ ...userForm, telefone: e.target.value })}
-            />
-            <input
-              className="w-full border rounded-lg px-3 py-2 text-sm"
-              placeholder="E-mail"
-              value={userForm.email}
-              onChange={(e) => setUserForm({ ...userForm, email: e.target.value })}
-            />
-            <input
-              type="password"
-              autoComplete="new-password"
-              className="w-full border rounded-lg px-3 py-2 text-sm"
-              placeholder={editingUserId ? 'Nova senha (vazio = manter)' : 'Senha'}
-              value={userForm.senha}
-              onChange={(e) => setUserForm({ ...userForm, senha: e.target.value })}
             />
             <button
               type="submit"

@@ -1,15 +1,8 @@
 // Supabase — Mercadim Assados
-// Sincroniza produtos, usuários, pedidos, caixa e config entre notebook e celulares.
-// Sem as variáveis VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY, o app usa só o
-// aparelho (Modo local). Com elas, usa a nuvem (Online) com o aparelho como cópia.
+// Login pelo Supabase Auth. Permissões, preço, estoque e caixa são controlados no banco
+// (ver supabase/schema.sql). O app precisa de internet.
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import type {
-  CashRegister,
-  Order,
-  Product,
-  StoreConfig,
-  User,
-} from '../types';
+import type { CashRegister, Order, Product, StoreConfig, User } from '../types';
 
 const url = import.meta.env.VITE_SUPABASE_URL as string | undefined;
 const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
@@ -33,7 +26,6 @@ export const userToRow = (u: User) => ({
   nome_fantasia: u.nomeFantasia ?? null,
   telefone: u.telefone,
   email: u.email,
-  senha: u.senha,
   foto: u.foto ?? null,
   biometria_ativa: u.biometriaAtiva,
   created_at: u.createdAt,
@@ -50,7 +42,7 @@ export const userFromRow = (r: Record<string, unknown>): User => ({
   nomeFantasia: (r.nome_fantasia as string) || undefined,
   telefone: String(r.telefone ?? ''),
   email: String(r.email),
-  senha: String(r.senha),
+  senha: '',
   foto: (r.foto as string) || undefined,
   biometriaAtiva: Boolean(r.biometria_ativa),
   createdAt: String(r.created_at),
@@ -86,29 +78,6 @@ export const productFromRow = (r: Record<string, unknown>): Product => ({
   createdAt: String(r.created_at),
 });
 
-export const orderToRow = (o: Order) => ({
-  id: o.id,
-  numero: o.numero,
-  cliente_id: o.clienteId,
-  cliente_nome: o.clienteNome,
-  cliente_telefone: o.clienteTelefone,
-  itens: o.itens,
-  total: o.total,
-  forma_pagamento: o.formaPagamento,
-  status: o.status,
-  horario_retirada: o.horarioRetirada,
-  observacoes: o.observacoes,
-  comprovante_pix: o.comprovantePix ?? null,
-  precisa_troco: o.precisaTroco ?? false,
-  troco_para: o.trocoPara ?? null,
-  valor_troco_calculado: o.valorTrocoCalculado ?? null,
-  notificacao_cliente_lida: o.notificacaoClienteLida,
-  notificacao_staff_lida: o.notificacaoStaffLida,
-  origem: o.origem,
-  created_at: o.createdAt,
-  updated_at: o.updatedAt,
-});
-
 export const orderFromRow = (r: Record<string, unknown>): Order => ({
   id: String(r.id),
   numero: String(r.numero),
@@ -132,22 +101,6 @@ export const orderFromRow = (r: Record<string, unknown>): Order => ({
   updatedAt: String(r.updated_at),
 });
 
-export const cashToRow = (c: CashRegister) => ({
-  id: c.id,
-  aberto: c.aberto,
-  operador_nome: c.operadorNome,
-  valor_inicial: c.valorInicial,
-  aberto_em: c.abertoEm,
-  fechado_em: c.fechadoEm ?? null,
-  movimentacoes: c.movimentacoes,
-  total_pix: c.totalPix ?? null,
-  total_dinheiro: c.totalDinheiro ?? null,
-  total_cartao: c.totalCartao ?? null,
-  total_sangrias: c.totalSangrias ?? null,
-  total_suprimentos: c.totalSuprimentos ?? null,
-  saldo_final_esperado: c.saldoFinalEsperado ?? null,
-});
-
 export const cashFromRow = (r: Record<string, unknown>): CashRegister => ({
   id: String(r.id),
   aberto: Boolean(r.aberto),
@@ -164,68 +117,66 @@ export const cashFromRow = (r: Record<string, unknown>): CashRegister => ({
   saldoFinalEsperado: (r.saldo_final_esperado as number) ?? undefined,
 });
 
-// ---------------- Leitura da nuvem ----------------
+// ---------------- Leitura ----------------
 
-export interface CloudData {
-  users: User[];
-  products: Product[];
-  orders: Order[];
-  config: StoreConfig | null;
-  cashRegister: CashRegister | null;
-  cashHistory: CashRegister[];
-}
-
-export async function loadAllFromCloud(): Promise<CloudData> {
+const db = () => {
   if (!supabase) throw new Error('Supabase não configurado');
+  return supabase;
+};
+
+const check = <R extends { error: { message: string } | null }>(res: R): R => {
+  if (res.error) throw new Error(res.error.message);
+  return res;
+};
+
+type Row = Record<string, unknown>;
+
+const categoryRank = (p: Product) =>
+  ['Assados e Carnes', 'Acompanhamentos', 'Sobremesas'].indexOf(p.categoria);
+
+// O banco só devolve o que o perfil de quem está logado pode ver.
+export async function loadAll() {
   const [u, p, o, cfg, cash] = await Promise.all([
-    supabase.from('users').select('*'),
-    supabase.from('products').select('*'),
-    supabase.from('orders').select('*').order('created_at', { ascending: false }),
-    supabase.from('store_config').select('*').eq('id', 'main').maybeSingle(),
-    supabase.from('cash_registers').select('*').order('aberto_em', { ascending: false }),
+    db().from('users').select('*').order('codigo'),
+    db().from('products').select('*').order('codigo'),
+    db().from('orders').select('*').order('created_at', { ascending: false }).limit(300),
+    db().from('store_config').select('*').eq('id', 'main').maybeSingle(),
+    db().from('cash_registers').select('*').order('aberto_em', { ascending: false }).limit(60),
   ]);
-  for (const res of [u, p, o, cfg, cash]) {
-    if (res.error) throw res.error;
-  }
-  const registers = (cash.data ?? []).map((r) => cashFromRow(r as Record<string, unknown>));
-  const open = registers.find((r) => r.aberto) ?? null;
-  const history = registers
-    .filter((r) => !r.aberto)
-    .sort((a, b) => (b.fechadoEm ?? '').localeCompare(a.fechadoEm ?? ''));
+  [u, p, o, cfg, cash].forEach(check);
+  const registers = ((cash.data ?? []) as Row[]).map(cashFromRow);
   return {
-    users: (u.data ?? []).map((r) => userFromRow(r as Record<string, unknown>)),
-    products: (p.data ?? []).map((r) => productFromRow(r as Record<string, unknown>)),
-    orders: (o.data ?? []).map((r) => orderFromRow(r as Record<string, unknown>)),
-    config: cfg.data ? (cfg.data.data as StoreConfig) : null,
-    cashRegister: open,
-    cashHistory: history,
+    users: ((u.data ?? []) as Row[]).map(userFromRow),
+    // Cardápio na ordem: Assados, Acompanhamentos, Sobremesas.
+    products: ((p.data ?? []) as Row[])
+      .map(productFromRow)
+      .sort((a, b) => categoryRank(a) - categoryRank(b) || a.codigo.localeCompare(b.codigo)),
+    orders: ((o.data ?? []) as Row[]).map(orderFromRow),
+    config: cfg.data ? ((cfg.data as Row).data as StoreConfig) : null,
+    cashRegister: registers.find((r) => r.aberto) ?? null,
+    cashHistory: registers
+      .filter((r) => !r.aberto)
+      .sort((a, b) => (b.fechadoEm ?? '').localeCompare(a.fechadoEm ?? '')),
   };
 }
 
-// ---------------- Escrita na nuvem ----------------
-// Só sobe o que mudou e só apaga o que foi excluído de propósito (ver merge.ts).
+// ---------------- Escrita ----------------
 
-export async function pushChanges<T>(
-  table: 'users' | 'products' | 'orders' | 'cash_registers',
-  upload: T[],
-  remove: string[],
-  toRow: (r: T) => Record<string, unknown>,
-): Promise<void> {
-  if (!supabase) return;
-  if (upload.length > 0) {
-    const { error } = await supabase.from(table).upsert(upload.map(toRow), { onConflict: 'id' });
-    if (error) throw error;
-  }
-  if (remove.length > 0) {
-    const { error } = await supabase.from(table).delete().in('id', remove);
-    if (error) throw error;
-  }
-}
+export const rpc = async (fn: string, args: Record<string, unknown> = {}) =>
+  check(await db().rpc(fn, args)).data as unknown;
 
-export async function pushConfig(config: StoreConfig): Promise<void> {
-  if (!supabase) return;
-  const { error } = await supabase
-    .from('store_config')
-    .upsert({ id: 'main', data: config }, { onConflict: 'id' });
-  if (error) throw error;
-}
+export const saveProductRows = async (list: Product[]) => {
+  check(await db().from('products').upsert(list.map(productToRow), { onConflict: 'id' }));
+};
+
+export const deleteProductRow = async (id: string) => {
+  check(await db().from('products').delete().eq('id', id));
+};
+
+export const updateUserRow = async (id: string, patch: Row) => {
+  check(await db().from('users').update(patch).eq('id', id));
+};
+
+export const saveConfigRow = async (config: StoreConfig) => {
+  check(await db().from('store_config').upsert({ id: 'main', data: config }, { onConflict: 'id' }));
+};
