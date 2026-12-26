@@ -1374,62 +1374,48 @@ export default function App() {
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-1.5">
               {visibleCatalog.map((prod) => (
                 <div
                   key={prod.id}
-                  className="bg-[#171717] rounded-2xl shadow-sm border border-slate-100 overflow-hidden flex flex-col"
+                  className="bg-[#171717] rounded-lg border border-slate-100 overflow-hidden flex flex-col min-w-0"
                 >
                   {prod.foto && (
-                    <img
-                      src={prod.foto}
-                      alt={prod.nome}
-                      className="w-full h-44 object-cover"
-                    />
+                    <img src={prod.foto} alt={prod.nome} className="w-full h-20 object-cover" />
                   )}
-                  <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                  <div className="p-1.5 flex-1 flex flex-col justify-between gap-1">
                     <div>
-                      <div className="flex justify-between items-start gap-2">
-                        <h3 className="font-bold text-white">{prod.nome}</h3>
-                        <span className="text-[#FF8C1A] font-extrabold whitespace-nowrap">
-                          {formatBRL(prod.preco)}
-                          {prod.unidade === 'KG' ? '/kg' : ''}
-                        </span>
-                      </div>
-                      {prod.descricao && (
-                        <p className="text-xs text-[#8A8A8A] mt-1">{prod.descricao}</p>
-                      )}
-                      <p className="text-[11px] text-[#737373] mt-1">
-                        Disponível: {prod.estoque} {prod.unidade === 'KG' ? 'kg' : 'un'}
-                      </p>
+                      <h3 className="font-bold text-white text-[11px] leading-tight break-words">
+                        {prod.nome}
+                      </h3>
+                      <span className="text-[#FF8C1A] font-extrabold text-[11px] whitespace-nowrap">
+                        {formatBRL(prod.preco)}
+                        {prod.unidade === 'KG' ? '/kg' : ''}
+                      </span>
                     </div>
-
-                    <div className="flex items-center gap-2">
-                      <div className="flex-1">
-                        <label className="text-[10px] font-semibold text-[#8A8A8A] uppercase">
-                          {prod.unidade === 'KG' ? 'Qtd (kg)' : 'Qtd (un)'}
-                        </label>
-                        <input
-                          type="number"
-                          step={prod.unidade === 'KG' ? '0.1' : '1'}
-                          min={prod.unidade === 'KG' ? '0.1' : '1'}
-                          max={prod.estoque}
-                          placeholder={prod.unidade === 'KG' ? '0.5' : '1'}
-                          value={qtyInputs[prod.id] ?? (prod.unidade === 'KG' ? '0.5' : '1')}
-                          onChange={(e) =>
-                            setQtyInputs((prev) => ({ ...prev, [prod.id]: e.target.value }))
-                          }
-                          className="w-full border rounded-lg px-2.5 py-1.5 text-sm"
-                        />
-                      </div>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="number"
+                        aria-label={prod.unidade === 'KG' ? 'Quantidade em kg' : 'Quantidade'}
+                        step={prod.unidade === 'KG' ? '0.1' : '1'}
+                        min={prod.unidade === 'KG' ? '0.1' : '1'}
+                        max={prod.estoque}
+                        value={qtyInputs[prod.id] ?? (prod.unidade === 'KG' ? '0.5' : '1')}
+                        onChange={(e) =>
+                          setQtyInputs((prev) => ({ ...prev, [prod.id]: e.target.value }))
+                        }
+                        className="w-1/2 min-w-0 border rounded-md px-1 py-1 text-xs"
+                      />
                       <button
                         disabled={prod.estoque <= 0}
                         onClick={() => addToCart(prod)}
-                        className="mt-4 bg-[#FF6A00] hover:bg-[#E85D00] disabled:bg-slate-300 text-white px-4 py-2 rounded-lg text-sm font-semibold flex items-center gap-1"
+                        aria-label={`Adicionar ${prod.nome}`}
+                        className="flex-1 bg-[#FF6A00] hover:bg-[#E85D00] disabled:bg-slate-300 text-white py-1.5 rounded-md flex justify-center"
                       >
-                        <Plus className="w-4 h-4" /> Adicionar
+                        <Plus className="w-4 h-4" />
                       </button>
                     </div>
+                    {prod.estoque <= 0 && <p className="text-[10px] text-red-400">Esgotado</p>}
                   </div>
                 </div>
               ))}
