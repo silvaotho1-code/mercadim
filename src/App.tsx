@@ -1146,15 +1146,18 @@ export default function App() {
         </div>
       )}
 
-      {/* Header */}
+      {/* Header — escondido na Venda no Balcão */}
+      {activeTab !== 'BALCAO' && (
       <header className="text-white sticky top-0 z-30 shadow-lg shadow-black/50 border-b-2 border-[#FF6A00]/60 bg-gradient-to-r from-[#0A0A0A] via-[#1A0E05] to-[#0A0A0A]">
         <div className="max-w-7xl mx-auto px-4 py-2.5 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <img
-              src="/logo-mercadim-header.jpg"
-              alt={config.nomeLoja}
-              className="h-20 sm:h-24 w-auto max-w-[62vw] rounded-md object-contain shrink-0"
-            />
+            <div className="w-[72px] h-[72px] sm:w-24 sm:h-24 rounded-md bg-black flex items-center shrink-0">
+              <img
+                src="/logo-mercadim-header.jpg"
+                alt={config.nomeLoja}
+                className="w-full h-9 sm:h-12 object-fill"
+              />
+            </div>
             <div className="hidden sm:block truncate">
               <p className="text-[11px] text-[#FFC46B] font-medium truncate">
                 {currentUser.nome} ({currentUser.codigo}) •{' '}
@@ -1216,6 +1219,11 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Nome de quem está usando, no celular */}
+        <p className="sm:hidden px-4 pb-1.5 text-xs text-[#FFC46B] font-semibold truncate">
+          Olá, {currentUser.nome}
+        </p>
 
         {/* Navigation Bar */}
         <div className="overflow-x-auto no-scrollbar bg-[#111111] border-t border-[#FF6A00]/20">
@@ -1308,6 +1316,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      )}
 
       {/* Main Content — Balcão usa o monitor inteiro */}
       <main
@@ -1655,6 +1664,12 @@ export default function App() {
                 <span className="inline-flex w-16 h-16 rounded-2xl bg-gradient-to-br from-[#FF6A00] to-[#FF3D00] items-center justify-center shadow-lg shadow-orange-900/40">
                   <Wallet className="w-8 h-8 text-white" />
                 </span>
+                <button
+                  onClick={() => setActiveTab('PEDIDOS')}
+                  className="text-xs font-bold text-white bg-[#1F1F1F] border border-[#FF6A00]/60 rounded-full px-3 py-1.5"
+                >
+                  ← Voltar
+                </button>
                 <h2 className="text-xl font-extrabold text-white">Abrir Venda no Balcão</h2>
                 <p className="text-xs text-[#A3A3A3]">
                   Informe o valor inicial em caixa (fundo de troco) para iniciar as vendas.
@@ -1688,6 +1703,12 @@ export default function App() {
                     <Flame className="w-6 h-6 text-[#FF6A00]" /> Venda no Balcão
                   </h2>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                  onClick={() => setActiveTab('PEDIDOS')}
+                  className="text-xs font-bold text-white bg-[#1F1F1F] border border-[#FF6A00]/60 rounded-full px-3 py-1.5"
+                >
+                  ← Voltar
+                </button>
                     <span className="text-xs font-semibold text-[#FFC46B] bg-[#241A12] border border-[#FF6A00]/40 rounded-full px-3 py-1.5">
                       Caixa aberto • {cashRegister.operadorNome} • {formatBRL(cashTotals.saldoGaveta)}
                     </span>
@@ -1701,7 +1722,7 @@ export default function App() {
                 </div>
 
                 {/* Código de barras + busca */}
-                <div className="bg-[#171717] border border-[#2A2A2A] rounded-2xl p-3 sm:p-4 flex flex-col lg:flex-row gap-3">
+                <div className="bg-[#171717] border border-[#2A2A2A] rounded-xl p-2 flex flex-col lg:flex-row gap-2">
                   <div className="flex-1">
                     <label className="text-xs font-bold text-[#FF8C1A] uppercase tracking-wide flex items-center gap-1.5">
                       <Barcode className="w-4 h-4" /> Código de barras / código do produto
@@ -1717,7 +1738,7 @@ export default function App() {
                         if (e.key === 'Enter') handlePdvBarcode();
                       }}
                       placeholder="Bipe ou digite o código (ex.: ASS-001) e aperte Enter"
-                      className="w-full mt-1.5 border-2 border-[#FF6A00]/60 rounded-xl px-4 py-3 text-base font-bold focus:outline-none focus:ring-2 focus:ring-[#FF6A00] focus:border-[#FF6A00]"
+                      className="w-full mt-1 border-2 border-[#FF6A00]/60 rounded-lg px-3 py-1.5 text-sm font-bold focus:outline-none focus:ring-2 focus:ring-[#FF6A00] focus:border-[#FF6A00]"
                     />
                     {pdvBarcodeMsg && (
                       <p className="text-xs font-semibold text-[#FFC46B] mt-1.5">{pdvBarcodeMsg}</p>
@@ -1731,7 +1752,7 @@ export default function App() {
                       value={pdvSearch}
                       onChange={(e) => setPdvSearch(e.target.value)}
                       placeholder="Nome do produto..."
-                      className="w-full mt-1.5 border border-[#333333] rounded-xl px-4 py-3 text-base focus:outline-none focus:ring-2 focus:ring-[#FF6A00]"
+                      className="w-full mt-1 border border-[#333333] rounded-lg px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#FF6A00]"
                     />
                   </div>
                 </div>
